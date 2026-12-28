@@ -1,0 +1,2577 @@
+//! Main resolution engine: creates the oxc_resolver instance and resolves individual specifiers.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fallow_config::{MergedTsconfig, TsconfigPaths};
+use oxc_resolver::{Resolution, ResolveError, ResolveOptions};
+use serde_json::Value;
+
+use fallow_types::extract::StyleImport;
+
+use super::css_style_subpath::{
+    is_bare_style_package_reference, is_bare_style_subpath, is_plain_css_file,
+    resolve_failed_css_style_subpath, try_css_relative_subpath_fallback,
+};
+use super::extension_alias::{build_extension_aliases, extension_alias_matches};
+#[cfg(test)]
+use super::fallbacks::normalize_path_lexically;
+use super::fallbacks::{
+    lookup_internal_file_id, matches_plugin_path_alias, nearest_package_manifest,
+    package_imports_workspace_target, try_canonical_source_fallbacks, try_package_imports_fallback,
+    try_path_alias_fallback, try_pnpm_workspace_fallback, try_relative_output_source_fallbacks,
+    try_relative_package_root_source_fallback, try_source_fallback, try_workspace_package_fallback,
+};
+use super::file_attempt::{
+    ResolveFileAttempt, resolve_file_with_resolver_and_tsconfig_fallback,
+    resolve_file_with_tsconfig_fallback,
+};
+use super::inline_loaders::InlineLoaderRequest;
+use super::literal_question_mark::{
+    LiteralOrOxcResolution, is_script_extension, resolve_file_with_literal_question_mark,
+    with_appended_extension, with_exact_extension,
+};
+use super::package_credit::{
+    installed_workspace_package_target, package_usage_name_for_external_bare_specifier,
+    package_usage_name_for_import, uninstalled_plugin_alias_target_package,
+    uninstalled_tsconfig_alias_target_package,
+};
+use super::path_info::{
+    extract_package_name, has_custom_scheme, is_bare_specifier, is_path_alias,
+    is_valid_package_name, normalize_npm_specifier,
+};
+use super::project_root::{is_inside_project_root, try_project_package_outside_root};
+use super::react_native::{build_condition_names, build_extensions};
+use super::root_relative::try_root_relative_specifier;
+use super::static_dirs::try_static_dir_mapping;
+use super::style_context::{
+    StyleLookup, is_style_context, is_style_file, sass_import_of, style_lookup,
+    stylesheet_candidates, try_scss_fallbacks, uses_sass_lookup,
+};
+pub(super) use super::tsconfig_scope::local_tsconfig_chain;
+#[cfg(test)]
+use super::tsconfig_scope::{
+    collect_local_tsconfig_chain, resolve_tsconfig_reference_path, tsconfig_applies_to_file,
+};
+use super::types::{CanonicalizeCache, DenoImportMapEntry, ResolveContext, ResolveResult};
+use super::url_suffix::{resolve_failed_bare_query_specifier, strip_bare_query};
+use super::workspace_alias::{
+    resolve_failed_bare_package_specifier, try_aliased_workspace_package_fallback,
+};
+use crate::read_trace::{Resolver, TracedPath};
+
+#[cfg(test)]
+pub(super) use super::create_resolver;
+
+/// Derive script extension inference while sharing filesystem and PnP caches.
+///
+/// Fully specified asset targets remain valid; only extension inference excludes
+/// assets and component files so they cannot shadow script directory modules.
+pub(super) fn create_script_resolver(resolver: &Resolver) -> Resolver {
+    let mut options = resolver.options().clone();
+    options
+        .extensions
+        .retain(|extension| is_script_extension(extension));
+    resolver.clone_with_options(options)
+}
+
+/// Resolve a directory-relative request using the import's extension policy.
+///
+/// A stylesheet import selects a stylesheet first, and a script import selects
+/// a script first. The broad fallback preserves the other implicit targets.
+pub(super) fn resolve_with_extension_policy(
+    ctx: &ResolveContext<'_>,
+    directory: &Path,
+    specifier: &str,
+    lookup: StyleLookup,
+) -> Result<Resolution, ResolveError> {
+    if let Some(resolver) = ctx
+        .style_resolvers
+        .for_extensionless(ctx.resolver, lookup, specifier)
+    {
+        super::work::note_oxc_resolve(specifier);
+        if let Ok(resolved) = resolver.resolve(directory, specifier)
+            && is_style_file(resolved.path())
+        {
+            return Ok(resolved);
+        }
+    }
+    if lookup == StyleLookup::Script {
+        super::work::note_oxc_resolve(specifier);
+        if let Ok(resolved) = ctx.script_resolver.resolve(directory, specifier) {
+            return Ok(resolved);
+        }
+    }
+    super::work::note_oxc_resolve(specifier);
+    let resolved = ctx.resolver.resolve(directory, specifier)?;
+    if lookup.accepts_for_specifier(resolved.path(), specifier) {
+        Ok(resolved)
+    } else {
+        Err(ResolveError::NotFound(specifier.to_string()))
+    }
+}
+
+/// Build the [`ResolveOptions`] of the main resolver.
+///
+/// When React Native or Expo plugins are active, the platform extensions (for
+/// example `.web.tsx` and `.ios.ts`) come first in the extension list, as in
+/// Metro. The `extra_conditions` of the user come before the base conditions
+/// for the `exports` and `imports` of a package.
+///
+/// Exposed so a second resolver with different conditions can be derived from
+/// an existing one through `Resolver::clone_with_options`, sharing its
+/// filesystem cache and, on Yarn Plug'n'Play projects, the parsed manifest.
+pub(super) fn build_resolve_options(
+    root: &Path,
+    active_plugins: &[String],
+    extra_conditions: &[String],
+) -> ResolveOptions {
+    let mut options = ResolveOptions {
+        extensions: build_extensions(active_plugins),
+        extension_alias: build_extension_aliases(),
+        condition_names: build_condition_names(active_plugins, extra_conditions),
+        main_fields: vec!["module".into(), "main".into()],
+        ..Default::default()
+    };
+
+    options.tsconfig = Some(oxc_resolver::TsconfigDiscovery::Auto);
+
+    // oxc locates the PnP manifest by walking up from `cwd`, falling back to
+    // the process working directory. fallow never chdirs, so a run started
+    // outside the project (`fallow /path/to/repo`, an editor's language
+    // server) would otherwise miss the manifest and silently stay on the slow
+    // path. Anchor discovery to the manifest directory itself. Canonical,
+    // because the pnp crate diffs issuer paths against that directory and the
+    // issuers fallow feeds it are canonical.
+    let manifest_dir = find_yarn_pnp_manifest_dir(root);
+    options.yarn_pnp = manifest_dir.is_some();
+    options.cwd = manifest_dir.map(|dir| crate::read_trace::canonicalize(&dir).unwrap_or(dir));
+
+    options
+}
+
+/// The Yarn Plug'n'Play manifest.
+///
+/// Yarn 2 wrote `.pnp.js`, and installs with `pnpEnableInlining: false` split
+/// the runtime state into `.pnp.data.json`. The pnp crate behind oxc_resolver
+/// only opens `.pnp.cjs` and only parses an inlined payload, so those layouts
+/// are deliberately not probed: enabling PnP for them would fail every bare
+/// specifier instead of merely leaving them on the slower fallback path.
+const YARN_PNP_MANIFEST: &str = ".pnp.cjs";
+
+/// Find the directory holding the Yarn Plug'n'Play manifest that governs `root`.
+///
+/// PnP resolution is enabled per project rather than always-on. A PnP project
+/// has no populated `node_modules`, so without this every bare specifier misses
+/// and falls through to the much slower tsconfig fallback; conversely, turning
+/// it on for a non-PnP project would make the resolver consult a manifest that
+/// is not there.
+///
+/// Yarn writes the manifest only at the workspace root, so `root` and its
+/// ancestors are probed: analyzing one package of a PnP monorepo (`--root
+/// packages/app`, an editor workspace folder) still finds it. A directory
+/// named like the manifest is not an install, hence `is_file`.
+fn find_yarn_pnp_manifest_dir(root: &Path) -> Option<PathBuf> {
+    fallow_io::audit_snapshot::lookup_ancestors(root)
+        .find(|dir| dir.join(YARN_PNP_MANIFEST).traced_is_file())
+        .map(Path::to_path_buf)
+}
+
+pub(super) fn same_path(cache: &CanonicalizeCache, left: &Path, right: &Path) -> bool {
+    left == right
+        || cache
+            .get(left)
+            .zip(cache.get(right))
+            .is_some_and(|(a, b)| a == b)
+}
+
+pub(super) fn resolve_filesystem_path(
+    ctx: &ResolveContext<'_>,
+    path: &Path,
+) -> Option<ResolveResult> {
+    if let Some(&file_id) = ctx.raw_path_to_id.get(path) {
+        return Some(ResolveResult::InternalModule(file_id));
+    }
+    let canonical = ctx.canonicalize_cache.get(path)?;
+    if let Some(&file_id) = ctx.path_to_id.get(canonical.as_path()) {
+        return Some(ResolveResult::InternalModule(file_id));
+    }
+    if let Some(fallback) = ctx.canonical_fallback
+        && let Some(file_id) = fallback.get(&canonical)
+    {
+        return Some(ResolveResult::InternalModule(file_id));
+    }
+    path.traced_exists()
+        .then_some(ResolveResult::ExternalFile(canonical))
+}
+
+fn read_tsconfig_json(path: &Path) -> Option<Value> {
+    read_json_file(path)
+}
+
+/// The merged settings of a tsconfig and its `extends` chain, read once per
+/// run. The walk parses each config through the JSON cache, so a base config
+/// that many leaves extend is parsed once.
+pub(super) fn merged_tsconfig_cached(
+    ctx: &ResolveContext<'_>,
+    path: &Path,
+) -> Option<Arc<MergedTsconfig>> {
+    ctx.tsconfig_cache
+        .merged(path, &|config| read_tsconfig_json_cached(ctx, config))
+}
+
+pub(super) fn read_tsconfig_json_cached(
+    ctx: &ResolveContext<'_>,
+    path: &Path,
+) -> Option<Arc<Value>> {
+    ctx.tsconfig_cache.json(path, read_tsconfig_json)
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let content = crate::read_trace::read_to_string(path).ok()?;
+    if let Ok(json) = serde_json::from_str::<Value>(&content) {
+        return Some(json);
+    }
+    // Each foreign file follows the reader of its owner. tsconfig and jsconfig
+    // follow tsc, which is fallow's strict JSONC dialect. Deno config is loose,
+    // as in Deno (`parse_deno_to_value`). The root package.json is strict JSON
+    // (`PackageJson::load`). This best-effort read only adds the JSONC tsconfig
+    // case; workspace discovery reports a malformed root tsconfig chain.
+    fallow_config::jsonc::parse_to_value::<Value>(&content).ok()
+}
+
+fn path_alias_pattern_matches(pattern: &str, specifier: &str) -> bool {
+    if pattern == "*" {
+        return false;
+    }
+    path_alias_capture(pattern, specifier).is_some()
+}
+
+fn path_alias_capture<'a>(pattern: &str, specifier: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) if !prefix.is_empty() || !suffix.is_empty() => {
+            if specifier.starts_with(prefix)
+                && specifier.ends_with(suffix)
+                && specifier.len() >= prefix.len() + suffix.len()
+            {
+                Some(&specifier[prefix.len()..specifier.len() - suffix.len()])
+            } else {
+                None
+            }
+        }
+        Some(_) => Some(specifier),
+        None => (specifier == pattern).then_some(""),
+    }
+}
+
+fn matches_nearest_tsconfig_path_alias(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+) -> bool {
+    for tsconfig_path in local_tsconfig_chain(ctx, from_file).iter() {
+        let Some(merged) = merged_tsconfig_cached(ctx, tsconfig_path) else {
+            continue;
+        };
+        let Some(paths) = merged.paths() else {
+            continue;
+        };
+        return paths
+            .patterns
+            .keys()
+            .any(|pattern| path_alias_pattern_matches(pattern, specifier));
+    }
+    false
+}
+
+fn try_nearest_tsconfig_path_alias(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> Option<ResolveResult> {
+    let lookup = style_lookup(style, from_file);
+    let chain = local_tsconfig_chain(ctx, from_file);
+    for tsconfig_path in chain.iter() {
+        let Some(merged) = merged_tsconfig_cached(ctx, tsconfig_path) else {
+            continue;
+        };
+        let Some(paths) = merged.paths() else {
+            continue;
+        };
+        // TypeScript tries the `baseUrl` of the same config when `paths`
+        // resolves nothing.
+        return try_tsconfig_paths_from_config(ctx, &merged, &paths, specifier, lookup)
+            .or_else(|| try_tsconfig_base_url_from_config(ctx, &merged, specifier, lookup));
+    }
+    for tsconfig_path in chain.iter() {
+        let Some(merged) = merged_tsconfig_cached(ctx, tsconfig_path) else {
+            continue;
+        };
+        if merged.compiler_option("baseUrl").is_none() {
+            continue;
+        }
+        return try_tsconfig_base_url_from_config(ctx, &merged, specifier, lookup);
+    }
+    None
+}
+
+fn try_tsconfig_paths_from_config(
+    ctx: &ResolveContext<'_>,
+    merged: &MergedTsconfig,
+    paths: &TsconfigPaths<'_>,
+    specifier: &str,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    let (_, capture, targets) = select_path_alias(paths.patterns, specifier)?;
+    let targets = targets.as_array()?;
+
+    // Every target against `baseUrl` first, as TypeScript 5 resolves them,
+    // then every target against the `paths` config folder.
+    for base in paths.base_dirs() {
+        for target in targets.iter().filter_map(Value::as_str) {
+            let target = target.replacen('*', capture, 1);
+            let Some(absolute) = merged.resolve_path(&target, base) else {
+                continue;
+            };
+            if let Some(result) = try_tsconfig_alias_target(ctx, &absolute, lookup) {
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+/// The one `paths` pattern that TypeScript uses for `specifier`: an exact
+/// pattern, else the matching wildcard pattern with the longest prefix. The
+/// first pattern wins a tie. Returns the pattern, the wildcard capture and
+/// the target list.
+pub(super) fn select_path_alias<'p, 's>(
+    patterns: &'p serde_json::Map<String, Value>,
+    specifier: &'s str,
+) -> Option<(&'p str, &'s str, &'p Value)> {
+    let mut best: Option<(&'p str, &'s str, &'p Value)> = None;
+    for (pattern, targets) in patterns {
+        let Some(capture) = path_alias_capture(pattern, specifier) else {
+            continue;
+        };
+        if best.is_none_or(|(current, _, _)| {
+            path_alias_specificity(pattern) > path_alias_specificity(current)
+        }) {
+            best = Some((pattern.as_str(), capture, targets));
+        }
+    }
+    best
+}
+
+/// The rank of a `paths` pattern: an exact pattern ranks first, then the
+/// length of the prefix before the wildcard, as in TypeScript.
+fn path_alias_specificity(pattern: &str) -> usize {
+    pattern
+        .split_once('*')
+        .map_or(usize::MAX, |(prefix, _)| prefix.len())
+}
+
+fn try_tsconfig_base_url_from_config(
+    ctx: &ResolveContext<'_>,
+    merged: &MergedTsconfig,
+    specifier: &str,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    if specifier.starts_with('.') || Path::new(specifier).is_absolute() {
+        return None;
+    }
+    let base_dir = merged.path_option("baseUrl")?;
+    try_tsconfig_alias_target(ctx, &base_dir.join(specifier), lookup)
+}
+
+fn try_tsconfig_alias_target(
+    ctx: &ResolveContext<'_>,
+    target: &Path,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    if let Some(result) = resolve_tsconfig_alias_candidate(ctx, target, lookup) {
+        return Some(result);
+    }
+
+    if let Some(result) = try_tsconfig_alias_extension_alias(ctx, target, lookup) {
+        return Some(result);
+    }
+
+    if let Some(result) = stylesheet_candidates(target, lookup)
+        .iter()
+        .find_map(|candidate| resolve_tsconfig_alias_candidate(ctx, candidate, lookup))
+    {
+        return Some(result);
+    }
+
+    if let Some(result) = try_tsconfig_alias_directory(ctx, target, lookup) {
+        return Some(result);
+    }
+
+    if should_probe_extensions(ctx, target) {
+        for ext in ctx.extensions {
+            if let Some(result) =
+                resolve_tsconfig_alias_candidate(ctx, &with_appended_extension(target, ext), lookup)
+            {
+                return Some(result);
+            }
+        }
+    }
+
+    if target.extension().is_none() {
+        for ext in ctx.extensions {
+            let index = target.join(format!("index{ext}"));
+            if let Some(result) = resolve_tsconfig_alias_candidate(ctx, &index, lookup) {
+                return Some(result);
+            }
+        }
+    }
+
+    None
+}
+
+fn should_probe_extensions(ctx: &ResolveContext<'_>, target: &Path) -> bool {
+    target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| {
+            !ctx.extensions
+                .iter()
+                .any(|known| known.trim_start_matches('.') == ext)
+        })
+}
+
+fn try_tsconfig_alias_directory(
+    ctx: &ResolveContext<'_>,
+    target: &Path,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    if !target.traced_is_dir() {
+        return None;
+    }
+    if let Some(package_json) = read_json_file(&target.join("package.json")) {
+        for field in ["module", "main"] {
+            if let Some(entry) = package_json.get(field).and_then(Value::as_str)
+                && let Some(result) = try_tsconfig_alias_target(ctx, &target.join(entry), lookup)
+            {
+                return Some(result);
+            }
+        }
+    }
+    let parent = target.parent()?;
+    let name = target.file_name()?.to_str()?;
+    let relative = format!("./{name}");
+    let resolved = resolve_with_extension_policy(ctx, parent, &relative, lookup).ok()?;
+    resolve_tsconfig_alias_candidate(ctx, resolved.path(), lookup)
+}
+
+fn try_tsconfig_alias_extension_alias(
+    ctx: &ResolveContext<'_>,
+    target: &Path,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    let import_ext = target.extension().and_then(|ext| ext.to_str())?;
+    if !matches!(import_ext, "js" | "jsx" | "mjs" | "cjs") {
+        return None;
+    }
+    for ext in ctx
+        .extensions
+        .iter()
+        .filter(|ext| extension_alias_matches(import_ext, ext))
+    {
+        if let Some(result) =
+            resolve_tsconfig_alias_candidate(ctx, &with_exact_extension(target, ext), lookup)
+        {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// The file at `candidate`. Every lookup behind a tsconfig alias ends here, so
+/// a stylesheet import never selects a script through one.
+fn resolve_tsconfig_alias_candidate(
+    ctx: &ResolveContext<'_>,
+    candidate: &Path,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    if !lookup.accepts(candidate) {
+        return None;
+    }
+    if let Some(&file_id) = ctx.raw_path_to_id.get(candidate) {
+        return Some(ResolveResult::InternalModule(file_id));
+    }
+    if let Some(canonical) = ctx.canonicalize_cache.get(candidate) {
+        if let Some(&file_id) = ctx.path_to_id.get(canonical.as_path()) {
+            return Some(ResolveResult::InternalModule(file_id));
+        }
+        if let Some(fallback) = ctx.canonical_fallback
+            && let Some(file_id) = fallback.get(&canonical)
+        {
+            return Some(ResolveResult::InternalModule(file_id));
+        }
+        if let Some(file_id) = try_source_fallback(&canonical, ctx.path_to_id) {
+            return Some(ResolveResult::InternalModule(file_id));
+        }
+        if let Some(file_id) =
+            try_pnpm_workspace_fallback(&canonical, ctx.path_to_id, ctx.workspace_roots)
+        {
+            return Some(ResolveResult::InternalModule(file_id));
+        }
+    }
+    None
+}
+
+/// Return `true` when the path's extension is a JS/TS-family runtime extension.
+///
+/// Used to reject standard-resolver hits when the importer is a stylesheet:
+/// Sass's resolution algorithm only ever considers `.css` / `.scss` / `.sass`
+/// files, so a sibling `.tsx` / `.ts` / `.js` cannot legally satisfy a Sass
+/// `@use` / `@import`. The resolver's extension list mixes JS/TS and CSS,
+/// so without this guard `@use 'Widget'` from a `.scss` importer would
+/// resolve to a sibling `Widget.tsx` whenever both files exist. See #245.
+fn is_js_ts_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "ts" | "tsx" | "mts" | "cts" | "gts" | "js" | "jsx" | "mjs" | "cjs" | "gjs"
+            )
+        })
+}
+
+fn is_node_modules_path(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(segment) => segment == "node_modules",
+        _ => false,
+    })
+}
+
+fn should_preserve_node_modules_style_file(
+    specifier: &str,
+    from_file: &Path,
+    resolved_path: &Path,
+    style: StyleImport,
+) -> bool {
+    if !is_style_file(resolved_path) || !is_node_modules_path(resolved_path) {
+        return false;
+    }
+
+    let is_bare_subpath =
+        is_bare_specifier(specifier) && extract_package_name(specifier).as_str() != specifier;
+    if is_bare_subpath {
+        return true;
+    }
+
+    if is_bare_specifier(specifier) && is_style_context(style, from_file) {
+        return true;
+    }
+
+    is_node_modules_path(from_file) && (specifier.starts_with('.') || specifier.starts_with('/'))
+}
+
+fn try_style_condition_package_resolution(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> Option<ResolveResult> {
+    if !is_bare_style_package_reference(specifier) {
+        return None;
+    }
+    let resolver = ctx
+        .style_resolvers
+        .get(ctx.resolver, style_lookup(style, from_file))?;
+
+    let ResolveFileAttempt::Resolved {
+        resolution: resolved,
+        ..
+    } = resolve_file_with_resolver_and_tsconfig_fallback(ctx, resolver, from_file, specifier)
+    else {
+        return None;
+    };
+    let resolved_path = resolved.path();
+    if !is_style_file(resolved_path) {
+        return None;
+    }
+
+    if let Some(&file_id) = ctx.raw_path_to_id.get(resolved_path) {
+        return Some(ResolveResult::InternalModule(file_id));
+    }
+
+    if should_preserve_node_modules_style_file(specifier, from_file, resolved_path, style) {
+        return Some(ResolveResult::ExternalFile(resolved_path.to_path_buf()));
+    }
+
+    if let Some(pkg_name) = package_usage_name_for_import(ctx, from_file, specifier, resolved_path)
+        && !ctx.workspace_roots.contains_key(pkg_name.as_str())
+    {
+        return Some(ResolveResult::NpmPackage(pkg_name));
+    }
+
+    if let Some(canonical) = ctx.canonicalize_cache.get(resolved_path) {
+        return Some(resolve_style_canonical_path(
+            ctx, from_file, specifier, style, canonical,
+        ));
+    }
+
+    package_usage_name_for_import(ctx, from_file, specifier, resolved_path)
+        .map(ResolveResult::NpmPackage)
+        .or_else(|| Some(ResolveResult::ExternalFile(resolved_path.to_path_buf())))
+}
+
+/// Classify the canonicalized style-resolver target: internal module via the
+/// id maps and fallbacks, preserved external `node_modules` style file, npm
+/// package, or external file.
+fn resolve_style_canonical_path(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    canonical: PathBuf,
+) -> ResolveResult {
+    if let Some(&file_id) = ctx.path_to_id.get(canonical.as_path()) {
+        return ResolveResult::InternalModule(file_id);
+    }
+    if let Some(fallback) = ctx.canonical_fallback
+        && let Some(file_id) = fallback.get(&canonical)
+    {
+        return ResolveResult::InternalModule(file_id);
+    }
+    if let Some(file_id) = try_source_fallback(&canonical, ctx.path_to_id) {
+        return ResolveResult::InternalModule(file_id);
+    }
+    if let Some(file_id) =
+        try_pnpm_workspace_fallback(&canonical, ctx.path_to_id, ctx.workspace_roots)
+    {
+        return ResolveResult::InternalModule(file_id);
+    }
+    if should_preserve_node_modules_style_file(specifier, from_file, &canonical, style) {
+        return ResolveResult::ExternalFile(canonical);
+    }
+    if let Some(pkg_name) = package_usage_name_for_import(ctx, from_file, specifier, &canonical)
+        && !ctx.workspace_roots.contains_key(pkg_name.as_str())
+    {
+        return ResolveResult::NpmPackage(pkg_name);
+    }
+    if is_inside_project_root(ctx, &canonical)
+        && matches_nearest_tsconfig_path_alias(ctx, from_file, specifier)
+    {
+        return ResolveResult::ExternalFile(canonical);
+    }
+    if let Some(pkg_name) = package_usage_name_for_external_bare_specifier(specifier) {
+        return ResolveResult::NpmPackage(pkg_name);
+    }
+    ResolveResult::ExternalFile(canonical)
+}
+
+struct ResolvedPathContext<'ctx, 'resolve> {
+    ctx: &'resolve ResolveContext<'ctx>,
+    from_file: &'resolve Path,
+    specifier: &'resolve str,
+    style: StyleImport,
+}
+
+impl ResolvedPathContext<'_, '_> {
+    fn resolve(&self, resolved_path: &Path) -> ResolveResult {
+        if let Some(&file_id) = self.ctx.raw_path_to_id.get(resolved_path) {
+            return ResolveResult::InternalModule(file_id);
+        }
+        if let Some(result) = self.bare_package_result(resolved_path) {
+            return result;
+        }
+
+        match self.ctx.canonicalize_cache.get(resolved_path) {
+            Some(canonical) => self.resolve_canonical_path(canonical),
+            None => self.resolve_uncanonicalized_path(resolved_path),
+        }
+    }
+
+    fn bare_package_result(&self, resolved_path: &Path) -> Option<ResolveResult> {
+        if !is_bare_specifier(self.specifier)
+            || resolved_path
+                .as_os_str()
+                .as_encoded_bytes()
+                .windows(7)
+                .any(|window| window == b"/.pnpm/" || window == b"\\.pnpm\\")
+        {
+            return None;
+        }
+        let pkg_name =
+            package_usage_name_for_import(self.ctx, self.from_file, self.specifier, resolved_path)?;
+        if self.ctx.workspace_roots.contains_key(pkg_name.as_str()) {
+            return None;
+        }
+        Some(self.package_result_or_preserved_file(pkg_name, resolved_path))
+    }
+
+    fn resolve_canonical_path(&self, canonical: PathBuf) -> ResolveResult {
+        if let Some(&file_id) = self.ctx.path_to_id.get(canonical.as_path()) {
+            ResolveResult::InternalModule(file_id)
+        } else if let Some(fallback) = self.ctx.canonical_fallback
+            && let Some(file_id) = fallback.get(&canonical)
+        {
+            ResolveResult::InternalModule(file_id)
+        } else if let Some(file_id) = try_canonical_source_fallbacks(self.ctx, &canonical) {
+            ResolveResult::InternalModule(file_id)
+        } else if let Some(result) = self.package_or_external_result(&canonical) {
+            result
+        } else {
+            ResolveResult::ExternalFile(canonical)
+        }
+    }
+
+    fn resolve_uncanonicalized_path(&self, resolved_path: &Path) -> ResolveResult {
+        if let Some(file_id) = try_source_fallback(resolved_path, self.ctx.path_to_id) {
+            ResolveResult::InternalModule(file_id)
+        } else if let Some(file_id) = try_pnpm_workspace_fallback(
+            resolved_path,
+            self.ctx.path_to_id,
+            self.ctx.workspace_roots,
+        ) {
+            ResolveResult::InternalModule(file_id)
+        } else if let Some(result) = self.package_or_external_result(resolved_path) {
+            result
+        } else {
+            ResolveResult::ExternalFile(resolved_path.to_path_buf())
+        }
+    }
+
+    fn package_or_external_result(&self, path: &Path) -> Option<ResolveResult> {
+        if let Some(result) = try_project_package_outside_root(
+            self.ctx,
+            self.from_file,
+            self.specifier,
+            self.style,
+            path,
+        ) {
+            return Some(result);
+        }
+        if let Some(pkg_name) =
+            package_usage_name_for_import(self.ctx, self.from_file, self.specifier, path)
+        {
+            if self.ctx.workspace_roots.contains_key(pkg_name.as_str())
+                && let Some(result) = try_aliased_workspace_package_fallback(
+                    self.ctx,
+                    self.from_file,
+                    self.specifier,
+                    self.style,
+                )
+            {
+                return Some(result);
+            }
+            return Some(self.package_result_or_preserved_file(pkg_name, path));
+        }
+
+        // A resolved path alias target can be absent from the project file index when
+        // ignorePatterns excluded it. Keep the concrete target instead of reclassifying
+        // the alias's bare-looking specifier as an npm package.
+        if is_inside_project_root(self.ctx, path)
+            && matches_nearest_tsconfig_path_alias(self.ctx, self.from_file, self.specifier)
+        {
+            return Some(ResolveResult::ExternalFile(path.to_path_buf()));
+        }
+
+        package_usage_name_for_external_bare_specifier(self.specifier)
+            .map(ResolveResult::NpmPackage)
+    }
+
+    fn package_result_or_preserved_file(&self, pkg_name: String, path: &Path) -> ResolveResult {
+        if should_preserve_node_modules_style_file(self.specifier, self.from_file, path, self.style)
+        {
+            ResolveResult::ExternalFile(path.to_path_buf())
+        } else {
+            ResolveResult::NpmPackage(pkg_name)
+        }
+    }
+}
+
+/// Outcome of normalizing a specifier's scheme prefix.
+enum SpecifierNormalization {
+    /// The specifier is an external scheme (`jsr:`, URL, `data:`, empty `npm:`).
+    External(ResolveResult),
+    /// The specifier is resolvable; carries the scheme-stripped form.
+    Resolvable(String),
+}
+
+/// Strip `jsr:` / `npm:` / URL / `data:` schemes, short-circuiting to an
+/// external result when the scheme is not internally resolvable.
+fn normalize_resolve_specifier(specifier: &str) -> SpecifierNormalization {
+    if specifier.starts_with("jsr:") {
+        return SpecifierNormalization::External(ResolveResult::ExternalFile(PathBuf::from(
+            specifier,
+        )));
+    }
+    let resolvable = if let Some(rest) = specifier.strip_prefix("npm:") {
+        let normalized = normalize_npm_specifier(rest);
+        if normalized.is_empty() {
+            return SpecifierNormalization::External(ResolveResult::ExternalFile(PathBuf::from(
+                specifier,
+            )));
+        }
+        normalized
+    } else {
+        specifier.to_string()
+    };
+
+    if resolvable.contains("://") || resolvable.starts_with("data:") {
+        return SpecifierNormalization::External(ResolveResult::ExternalFile(PathBuf::from(
+            resolvable,
+        )));
+    }
+    SpecifierNormalization::Resolvable(resolvable)
+}
+
+/// Resolve a specifier that an import site asked for, and count the request.
+///
+/// Import sites call this function. Internal retries call
+/// [`resolve_specifier`] directly, so the count stays one per request.
+pub(super) fn resolve_import_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> ResolveResult {
+    super::work::note_specifier(specifier, style);
+    super::memo::resolve_once(from_file, specifier, style, || {
+        resolve_specifier(ctx, from_file, specifier, style)
+    })
+}
+
+/// Resolve a single import specifier to a target.
+///
+/// `style` is the stylesheet syntax of the import. It enables the Sass
+/// fallbacks for a Sass `<style>` block of an SFC, without applying them to the
+/// script imports of the same file.
+pub(super) fn resolve_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> ResolveResult {
+    if style == StyleImport::CssFromSass {
+        // A bare path has the `./` prefix of a Sass path, so the CSS lookup alone
+        // can miss a package.
+        let target = resolve_specifier(ctx, from_file, specifier, StyleImport::Css);
+        if target.internal_file_id().is_some() || matches!(target, ResolveResult::ExternalFile(_)) {
+            return target;
+        }
+        return resolve_specifier(ctx, from_file, specifier, sass_import_of(from_file));
+    }
+    let Some(request) = InlineLoaderRequest::parse(specifier) else {
+        return resolve_plain_specifier(ctx, from_file, specifier, style);
+    };
+    // A `!` is also valid in a file name, so a request without a prefix
+    // resolves as a plain path first. `InlineLoaderRequest::resolved` makes
+    // the same choice from the target when the graph and the analysis layer
+    // read the edge.
+    if !request.has_prefix() {
+        let plain = resolve_plain_specifier(ctx, from_file, specifier, style);
+        if plain.internal_file_id().is_some() || matches!(plain, ResolveResult::ExternalFile(_)) {
+            return plain;
+        }
+        // An installed package file with a `!` in its name (`pkg/a!b.js`).
+        // A bare request that does not resolve to a file falls back to its
+        // package name, so only a resolved file counts.
+        if plain.is_bare_package()
+            && plain
+                .package_usage_name()
+                .is_some_and(|package| request.names_package_file(specifier, package))
+            && matches!(
+                resolve_file_with_tsconfig_fallback(
+                    ctx,
+                    from_file,
+                    specifier,
+                    style_lookup(style, from_file)
+                ),
+                ResolveFileAttempt::Resolved { .. }
+            )
+        {
+            return plain;
+        }
+    }
+    // A webpack inline loader request resolves to its resource. The analysis
+    // layer credits the loader packages, see `inline_loaders`.
+    // An unresolved resource keeps the full request, so the report and
+    // `ignoreUnresolvedImports` match the text in the source file.
+    match resolve_plain_specifier(ctx, from_file, request.resource(), style) {
+        ResolveResult::Unresolvable(_) => ResolveResult::Unresolvable(specifier.to_string()),
+        resolved => resolved,
+    }
+}
+
+/// Resolve a specifier that is not a webpack inline loader request.
+fn resolve_plain_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> ResolveResult {
+    // Deno import maps rewrite matching specifiers within the nearest package
+    // scope. Mapped targets may be external schemes or config-relative paths.
+    let mapped = if ctx.has_deno_import_maps {
+        nearest_package_manifest(ctx.package_manifests, from_file)
+            .and_then(|manifest| apply_import_map(&manifest.deno_import_map, specifier))
+    } else {
+        None
+    };
+    let after_import_map = mapped
+        .as_ref()
+        .map_or(specifier, |(mapped, _base)| mapped.as_str());
+
+    let normalized;
+    let specifier = match normalize_resolve_specifier(after_import_map) {
+        SpecifierNormalization::External(result) => return result,
+        SpecifierNormalization::Resolvable(spec) => {
+            normalized = spec;
+            normalized.as_str()
+        }
+    };
+
+    if let Some((_mapped, base)) = mapped
+        && (specifier.starts_with("./") || specifier.starts_with("../"))
+    {
+        return try_import_map_relative(ctx, base, specifier, style_lookup(style, from_file))
+            .unwrap_or_else(|| ResolveResult::Unresolvable(specifier.to_string()));
+    }
+
+    if let Some(result) = try_pre_file_resolution_fallbacks(ctx, from_file, specifier, style) {
+        return result;
+    }
+
+    let flags = FailureFlags::new(ctx, from_file, specifier);
+    resolve_file_or_failed(ctx, from_file, specifier, style, flags)
+}
+
+/// Apply exact or longest slash-prefix matching across an effective import map.
+fn apply_import_map<'a>(
+    import_map: &'a [DenoImportMapEntry],
+    specifier: &str,
+) -> Option<(String, &'a Path)> {
+    if let Some(entry) = import_map.iter().find(|entry| entry.key == specifier) {
+        return Some((entry.target.clone(), &entry.declaring_dir));
+    }
+
+    import_map
+        .iter()
+        .filter(|entry| entry.key.ends_with('/') && specifier.starts_with(&entry.key))
+        .max_by_key(|entry| entry.key.len())
+        .map(|entry| {
+            (
+                format!("{}{}", entry.target, &specifier[entry.key.len()..]),
+                entry.declaring_dir.as_path(),
+            )
+        })
+}
+
+/// Resolve a relative import-map target from its declaring config directory.
+fn try_import_map_relative(
+    ctx: &ResolveContext<'_>,
+    declaring_dir: &Path,
+    relative: &str,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    let config_file = declaring_dir.join("__fallow_import_map_resolve__");
+    let ResolveFileAttempt::Resolved {
+        resolution: resolved,
+        ..
+    } = resolve_file_with_tsconfig_fallback(ctx, &config_file, relative, lookup)
+    else {
+        return None;
+    };
+    lookup_internal_file_id(ctx, resolved.path()).map(ResolveResult::InternalModule)
+}
+
+fn try_pre_file_resolution_fallbacks(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+) -> Option<ResolveResult> {
+    if let Some(result) = try_static_dir_mapping(ctx, from_file, specifier) {
+        return Some(result);
+    }
+
+    if let Some(result) =
+        try_root_relative_specifier(ctx, from_file, specifier, style_lookup(style, from_file))
+    {
+        return Some(result);
+    }
+
+    if style.loads_stylesheet()
+        && let Some(result) = try_scss_fallbacks(ctx, from_file, specifier, style)
+    {
+        return Some(result);
+    }
+
+    try_style_condition_package_resolution(ctx, from_file, specifier, style)
+}
+
+fn resolve_file_or_failed(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    flags: FailureFlags,
+) -> ResolveResult {
+    match resolve_file_with_literal_question_mark(
+        ctx,
+        from_file,
+        specifier,
+        style_lookup(style, from_file),
+    ) {
+        LiteralOrOxcResolution::Literal {
+            path,
+            used_tsconfig_fallback,
+        } => resolve_resolved_specifier(
+            ctx,
+            from_file,
+            specifier,
+            style,
+            &path,
+            flags.with_value(FailureFlags::TSCONFIG_FALLBACK, used_tsconfig_fallback),
+        ),
+        LiteralOrOxcResolution::Oxc {
+            resolution,
+            used_tsconfig_fallback,
+        } => resolve_resolved_specifier(
+            ctx,
+            from_file,
+            specifier,
+            style,
+            resolution.path(),
+            flags.with_value(FailureFlags::TSCONFIG_FALLBACK, used_tsconfig_fallback),
+        ),
+        LiteralOrOxcResolution::Failed {
+            used_tsconfig_fallback,
+        } => resolve_failed_specifier(
+            ctx,
+            from_file,
+            specifier,
+            style,
+            flags.with_value(FailureFlags::TSCONFIG_FALLBACK, used_tsconfig_fallback),
+        ),
+    }
+}
+
+/// Map a successfully resolved file to a `ResolveResult`, applying the
+/// SCSS-importer JS/TS rejection and tsconfig-fallback alias retries before
+/// classifying the resolved path.
+fn resolve_resolved_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    resolved_path: &Path,
+    flags: FailureFlags,
+) -> ResolveResult {
+    let is_sass_file_import = style == StyleImport::None && uses_sass_lookup(style, from_file);
+    if is_sass_file_import && is_js_ts_extension(resolved_path) {
+        if let Some(result) = try_scss_fallbacks(ctx, from_file, specifier, style) {
+            return result;
+        }
+        return ResolveResult::Unresolvable(specifier.to_string());
+    }
+    if flags.contains(FailureFlags::TSCONFIG_FALLBACK) {
+        if let Some(result) = try_tsconfig_root_dirs(ctx, from_file, specifier) {
+            return result;
+        }
+        if (flags.contains(FailureFlags::IS_BARE)
+            || flags.contains(FailureFlags::IS_ALIAS)
+            || flags.contains(FailureFlags::MATCHES_PLUGIN_ALIAS))
+            && let Some(result) = try_nearest_tsconfig_path_alias(ctx, from_file, specifier, style)
+        {
+            return result;
+        }
+        if matches_nearest_tsconfig_path_alias(ctx, from_file, specifier) {
+            return ResolveResult::Unresolvable(specifier.to_string());
+        }
+    }
+    let result = ResolvedPathContext {
+        ctx,
+        from_file,
+        specifier,
+        style,
+    }
+    .resolve(resolved_path);
+    credit_workspace_package_target(ctx, from_file, specifier, style, resolved_path, result)
+}
+
+/// Keep dependency credit for a workspace package import that resolved to the
+/// source file of the package.
+///
+/// Two forms reach the source file through the install symlink: a package
+/// `imports` alias whose target names the workspace package, and a direct
+/// `@acme/lib/...` import. Both keep the package name on the edge, so the
+/// dependency checks treat them the same as an import of an npm package.
+fn credit_workspace_package_target(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    resolved_path: &Path,
+    result: ResolveResult,
+) -> ResolveResult {
+    let ResolveResult::InternalModule(file_id) = result else {
+        return result;
+    };
+    let package_name = if specifier.starts_with('#') {
+        package_imports_workspace_target(ctx, from_file, specifier, resolved_path)
+    } else {
+        self_reference_package_target(ctx, from_file, specifier, style, file_id).or_else(|| {
+            installed_workspace_package_target(ctx, from_file, specifier, resolved_path)
+        })
+    };
+    match package_name {
+        Some(package_name) => ResolveResult::InternalPackageModule {
+            file_id,
+            package_name,
+        },
+        None => result,
+    }
+}
+
+/// Preserve verified package identity when its own exports resolve internally.
+/// Path aliases remain ordinary internal edges even if their spelling is a
+/// package name, because they did not establish package-export provenance.
+fn self_reference_package_target(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    file_id: fallow_types::discover::FileId,
+) -> Option<String> {
+    let package_name = package_usage_name_for_external_bare_specifier(specifier)?;
+    let manifest = nearest_package_manifest(ctx.package_manifests, from_file)?;
+    if manifest.name.as_deref() != Some(package_name.as_str())
+        || manifest.package_json.exports.is_none()
+    {
+        return None;
+    }
+    if matches_nearest_tsconfig_path_alias(ctx, from_file, specifier) {
+        return None;
+    }
+    match try_workspace_package_fallback(ctx, specifier, style_lookup(style, from_file))? {
+        ResolveResult::InternalPackageModule {
+            file_id: exported_file,
+            package_name,
+        } if exported_file == file_id => Some(package_name),
+        _ => None,
+    }
+}
+
+fallow_types::flag_set! {
+    struct FailureFlags {
+        TSCONFIG_FALLBACK,
+        IS_BARE,
+        IS_ALIAS,
+        MATCHES_PLUGIN_ALIAS,
+    }
+}
+
+impl FailureFlags {
+    fn new(ctx: &ResolveContext<'_>, from_file: &Path, specifier: &str) -> Self {
+        fallow_types::flag_set!(FailureFlags {
+            IS_BARE: is_bare_specifier(specifier),
+            IS_ALIAS: is_path_alias(specifier),
+            MATCHES_PLUGIN_ALIAS: matches_plugin_path_alias(ctx, from_file, specifier),
+        })
+    }
+}
+
+fn resolve_failed_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    flags: FailureFlags,
+) -> ResolveResult {
+    if let Some(result) = try_failed_primary_fallbacks(
+        ctx,
+        from_file,
+        specifier,
+        style,
+        flags.contains(FailureFlags::TSCONFIG_FALLBACK),
+        flags.contains(FailureFlags::IS_BARE)
+            || flags.contains(FailureFlags::IS_ALIAS)
+            || flags.contains(FailureFlags::MATCHES_PLUGIN_ALIAS),
+    ) {
+        return result;
+    }
+
+    let matches_tsconfig_path_alias =
+        matches_nearest_tsconfig_path_alias(ctx, from_file, specifier);
+
+    if let Some(result) = try_failed_package_fallbacks(ctx, from_file, specifier) {
+        return result;
+    }
+    if matches_tsconfig_path_alias
+        && let Some(pkg_name) = uninstalled_tsconfig_alias_target_package(ctx, from_file, specifier)
+        && !ctx.workspace_roots.contains_key(pkg_name.as_str())
+    {
+        return ResolveResult::NpmPackage(pkg_name);
+    }
+
+    if flags.contains(FailureFlags::IS_ALIAS) || flags.contains(FailureFlags::MATCHES_PLUGIN_ALIAS)
+    {
+        return resolve_failed_alias_specifier(
+            ctx,
+            from_file,
+            specifier,
+            style,
+            flags.contains(FailureFlags::IS_BARE),
+        );
+    }
+    resolve_failed_regular_specifier(
+        ctx,
+        from_file,
+        specifier,
+        style,
+        flags.contains(FailureFlags::IS_BARE),
+        matches_tsconfig_path_alias,
+    )
+}
+
+fn resolve_failed_regular_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    is_bare: bool,
+    matches_tsconfig_path_alias: bool,
+) -> ResolveResult {
+    if let Some(result) = try_css_relative_subpath_fallback(ctx, from_file, specifier, style) {
+        return result;
+    }
+    // A scheme module needs no valid package name, and a stylesheet can import
+    // one too. A tsconfig alias with a colon keeps its missing target.
+    if is_bare && !matches_tsconfig_path_alias && has_custom_scheme(specifier) {
+        return ResolveResult::NpmPackage(extract_package_name(specifier));
+    }
+    if is_plain_css_file(from_file) && is_bare_style_subpath(specifier) {
+        return resolve_failed_css_style_subpath(
+            ctx,
+            from_file,
+            specifier,
+            matches_tsconfig_path_alias,
+        );
+    }
+    if is_bare && let Some(base) = strip_bare_query(specifier) {
+        return resolve_failed_bare_query_specifier(
+            ctx,
+            from_file,
+            specifier,
+            base,
+            style,
+            matches_tsconfig_path_alias,
+        );
+    }
+    if is_bare && is_valid_package_name(specifier) {
+        return resolve_failed_bare_package_specifier(
+            ctx,
+            from_file,
+            specifier,
+            style,
+            matches_tsconfig_path_alias,
+        );
+    }
+    ResolveResult::Unresolvable(specifier.to_string())
+}
+
+fn try_failed_primary_fallbacks(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    used_tsconfig_fallback: bool,
+    can_try_nearest_alias: bool,
+) -> Option<ResolveResult> {
+    if let Some(result) = try_scss_fallbacks(ctx, from_file, specifier, style) {
+        return Some(result);
+    }
+
+    if used_tsconfig_fallback
+        && let Some(result) = try_tsconfig_root_dirs(ctx, from_file, specifier)
+    {
+        return Some(result);
+    }
+
+    if (used_tsconfig_fallback || can_try_nearest_alias)
+        && let Some(result) = try_nearest_tsconfig_path_alias(ctx, from_file, specifier, style)
+    {
+        return Some(result);
+    }
+
+    None
+}
+
+fn try_failed_package_fallbacks(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+) -> Option<ResolveResult> {
+    if let Some(result) = try_package_imports_fallback(ctx, from_file, specifier) {
+        return Some(result);
+    }
+    if let Some(result) = try_relative_package_root_source_fallback(ctx, from_file, specifier) {
+        return Some(result);
+    }
+    try_relative_output_source_fallbacks(ctx, from_file, specifier)
+}
+
+fn resolve_failed_alias_specifier(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    style: StyleImport,
+    is_bare: bool,
+) -> ResolveResult {
+    if let Some(result) =
+        try_path_alias_fallback(ctx, from_file, specifier, style_lookup(style, from_file))
+    {
+        return result;
+    }
+    if is_bare
+        && is_valid_package_name(specifier)
+        && let Some(result) =
+            try_aliased_workspace_package_fallback(ctx, from_file, specifier, style)
+    {
+        return result;
+    }
+    match uninstalled_plugin_alias_target_package(ctx, from_file, specifier) {
+        Some(pkg) if is_bare && !ctx.workspace_roots.contains_key(pkg.as_str()) => {
+            ResolveResult::NpmPackage(pkg)
+        }
+        _ => ResolveResult::Unresolvable(specifier.to_string()),
+    }
+}
+
+fn try_tsconfig_root_dirs(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+) -> Option<ResolveResult> {
+    if !specifier.starts_with('.') {
+        return None;
+    }
+    for tsconfig_path in local_tsconfig_chain(ctx, from_file).iter() {
+        let Some(merged) = merged_tsconfig_cached(ctx, tsconfig_path) else {
+            continue;
+        };
+        let has_root_dirs = merged.compiler_option("rootDirs").is_some();
+        let Some(roots) = merged.path_list_option("rootDirs") else {
+            continue;
+        };
+        let from_dir = from_file.parent().unwrap_or(from_file);
+        for root in &roots {
+            let Ok(relative_dir) = from_dir.strip_prefix(root) else {
+                continue;
+            };
+            for candidate_root in &roots {
+                let candidate = candidate_root.join(relative_dir).join(specifier);
+                if let Some(result) =
+                    try_tsconfig_alias_target(ctx, &candidate, StyleLookup::Script)
+                {
+                    return Some(result);
+                }
+            }
+        }
+        if has_root_dirs {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "specifier_tsconfig_include_tests.rs"]
+mod tsconfig_include_tests;
+
+#[cfg(test)]
+#[path = "specifier_tsconfig_extends_tests.rs"]
+mod tsconfig_extends_tests;
+
+#[cfg(test)]
+#[path = "specifier_tsconfig_paths_tests.rs"]
+mod tsconfig_paths_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use fallow_types::discover::FileId;
+    use fallow_types::extract::StyleImport;
+    use oxc_resolver::{JSONError, ResolveError};
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use tempfile::tempdir;
+
+    use crate::resolve::package_manifests::PackageManifests;
+    use crate::resolve::react_native;
+    use crate::resolve::types::{CanonicalizeCache, ResolveContext, TsconfigCache};
+
+    use super::super::file_attempt::is_tsconfig_error;
+    use super::super::package_credit::package_usage_name_for_resolved_package;
+    use super::super::tsconfig_scope::glob_values_match;
+    use super::{
+        SpecifierNormalization, is_js_ts_extension, is_node_modules_path, is_style_file,
+        matches_nearest_tsconfig_path_alias, normalize_resolve_specifier,
+        package_usage_name_for_external_bare_specifier, path_alias_pattern_matches,
+        resolve_tsconfig_reference_path, should_preserve_node_modules_style_file,
+        with_appended_extension, with_exact_extension,
+    };
+
+    #[test]
+    fn tsconfig_not_found_is_tsconfig_error() {
+        assert!(is_tsconfig_error(&ResolveError::TsconfigNotFound(
+            PathBuf::from("/nonexistent/tsconfig.json")
+        )));
+    }
+
+    #[test]
+    fn tsconfig_self_reference_is_tsconfig_error() {
+        assert!(is_tsconfig_error(&ResolveError::TsconfigSelfReference(
+            PathBuf::from("/project/tsconfig.json")
+        )));
+    }
+
+    #[test]
+    fn io_error_is_tsconfig_error() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(is_tsconfig_error(&ResolveError::from(io_err)));
+    }
+
+    #[test]
+    fn json_error_is_tsconfig_error() {
+        assert!(is_tsconfig_error(&ResolveError::Json(JSONError {
+            path: PathBuf::from("/project/tsconfig.json"),
+            message: "unexpected token".to_string(),
+            line: 1,
+            column: 1,
+        })));
+    }
+
+    #[test]
+    fn module_not_found_is_not_tsconfig_error() {
+        assert!(!is_tsconfig_error(&ResolveError::NotFound(
+            "./missing-module".to_string()
+        )));
+    }
+
+    #[test]
+    fn ignored_is_not_tsconfig_error() {
+        assert!(!is_tsconfig_error(&ResolveError::Ignored(PathBuf::from(
+            "/ignored"
+        ))));
+    }
+
+    #[test]
+    fn wildcard_tsconfig_path_alias_pattern_matches() {
+        assert!(path_alias_pattern_matches("@gen/*", "@gen/foo"));
+        assert!(path_alias_pattern_matches("@gen/*", "@gen/nested/foo"));
+        assert!(!path_alias_pattern_matches("@gen/*", "@other/foo"));
+    }
+
+    #[test]
+    fn exact_tsconfig_path_alias_pattern_matches() {
+        assert!(path_alias_pattern_matches("$lib", "$lib"));
+        assert!(!path_alias_pattern_matches("$lib", "$lib/utils"));
+    }
+
+    #[test]
+    fn wildcard_only_tsconfig_path_alias_pattern_does_not_match_everything() {
+        assert!(!path_alias_pattern_matches("*", "@gen/foo"));
+    }
+
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    #[test]
+    fn bare_directory_tsconfig_include_matches_nested_files() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src/features")).expect("src dir");
+        let source = root.join("src/features/button.ts");
+        fs::write(&source, "export const button = true;\n").expect("source");
+
+        assert!(glob_values_match(
+            root,
+            &[serde_json::json!("src")],
+            &source
+        ));
+    }
+
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    #[test]
+    fn bare_directory_tsconfig_include_does_not_match_sibling_files() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::create_dir_all(root.join("test")).expect("test dir");
+        let source = root.join("test/button.ts");
+        fs::write(&source, "export const button = true;\n").expect("source");
+
+        assert!(!glob_values_match(
+            root,
+            &[serde_json::json!("src")],
+            &source
+        ));
+    }
+
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    #[test]
+    fn detects_alias_from_nearest_tsconfig_even_when_chain_is_broken() {
+        let temp = tempdir().unwrap();
+        let project_root = temp.path().join("app");
+        let src_dir = project_root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let source_file = src_dir.join("index.ts");
+        fs::write(&source_file, "import '@gen/foo';").unwrap();
+        fs::write(
+            project_root.join("tsconfig.json"),
+            r#"{
+                "extends": "./.svelte-kit/tsconfig.json",
+                "compilerOptions": {
+                    "paths": {
+                        "@gen/*": ["../generated/build/ts/*"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let resolver = super::create_resolver(&project_root, &[], &[]);
+        let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
+        let extensions = react_native::build_extensions(&[]);
+        let path_to_id = FxHashMap::default();
+        let raw_path_to_id = FxHashMap::default();
+        let workspace_roots = FxHashMap::default();
+        let condition_names = react_native::build_condition_names(&[], &[]);
+        let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
+        let tsconfig_cache = TsconfigCache::default();
+        let canonicalize_cache = CanonicalizeCache::default();
+        let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
+        let ctx = ResolveContext {
+            resolver: &resolver,
+            script_resolver: &script_resolver,
+            style_resolvers: &style_resolvers,
+            stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
+            extensions: &extensions,
+            path_to_id: &path_to_id,
+            raw_path_to_id: &raw_path_to_id,
+            workspace_roots: &workspace_roots,
+            package_manifests: &PackageManifests::default(),
+            has_deno_import_maps: false,
+            condition_names: &condition_names,
+            path_aliases: &[],
+            scoped_path_aliases: &[],
+            scss_include_paths: &[],
+            static_dir_mappings: &[],
+            framework_static_dir_mappings: &[],
+            root: &project_root,
+            canonical_fallback: None,
+            tsconfig_errors: &tsconfig_errors,
+            tsconfig_cache: &tsconfig_cache,
+            canonicalize_cache: &canonicalize_cache,
+        };
+
+        assert!(matches_nearest_tsconfig_path_alias(
+            &ctx,
+            &source_file,
+            "@gen/foo"
+        ));
+        assert!(!matches_nearest_tsconfig_path_alias(
+            &ctx,
+            &source_file,
+            "@other/foo"
+        ));
+    }
+
+    // ---- normalize_resolve_specifier (lines 1285-1308) ----
+
+    #[test]
+    fn jsr_scheme_is_external() {
+        let result = normalize_resolve_specifier("jsr:@std/path");
+        assert!(
+            matches!(result, SpecifierNormalization::External(_)),
+            "jsr: scheme must short-circuit to External"
+        );
+    }
+
+    #[test]
+    fn npm_scheme_with_version_strips_to_bare_package() {
+        let result = normalize_resolve_specifier("npm:preact@10/hooks");
+        let SpecifierNormalization::Resolvable(s) = result else {
+            panic!("npm: with version should be Resolvable");
+        };
+        assert_eq!(s, "preact/hooks");
+    }
+
+    #[test]
+    fn npm_scheme_scoped_package_with_version_strips_version() {
+        let result = normalize_resolve_specifier("npm:@supabase/supabase-js@2");
+        let SpecifierNormalization::Resolvable(s) = result else {
+            panic!("npm: scoped should be Resolvable");
+        };
+        assert_eq!(s, "@supabase/supabase-js");
+    }
+
+    #[test]
+    fn npm_scheme_empty_body_is_external() {
+        let result = normalize_resolve_specifier("npm:");
+        assert!(
+            matches!(result, SpecifierNormalization::External(_)),
+            "bare npm: with no body must be External"
+        );
+    }
+
+    #[test]
+    fn https_url_is_external() {
+        let result = normalize_resolve_specifier("https://deno.land/std/path.ts");
+        assert!(
+            matches!(result, SpecifierNormalization::External(_)),
+            "https:// URL must be External"
+        );
+    }
+
+    #[test]
+    fn data_uri_is_external() {
+        let result = normalize_resolve_specifier("data:text/javascript,export default 42;");
+        assert!(
+            matches!(result, SpecifierNormalization::External(_)),
+            "data: URI must be External"
+        );
+    }
+
+    #[test]
+    fn plain_bare_specifier_is_resolvable() {
+        let result = normalize_resolve_specifier("react");
+        let SpecifierNormalization::Resolvable(s) = result else {
+            panic!("plain bare specifier must be Resolvable");
+        };
+        assert_eq!(s, "react");
+    }
+
+    // ---- plugin alias prefix matching ----
+
+    fn specifier_matches_alias_prefix(specifier: &str, prefix: &str) -> bool {
+        super::super::fallbacks::alias_match_remainder(specifier, prefix).is_some()
+    }
+
+    #[test]
+    fn alias_prefix_bare_at_sign_does_not_match_scoped_package() {
+        assert!(
+            !specifier_matches_alias_prefix("@radix-ui/react-checkbox", "@"),
+            "bare '@' must NOT match scoped packages"
+        );
+    }
+
+    #[test]
+    fn alias_prefix_tilde_does_not_match_tilde_name() {
+        assert!(
+            !specifier_matches_alias_prefix("~utils", "~"),
+            "'~' prefix must NOT match '~utils' (no slash)"
+        );
+    }
+
+    // ---- is_node_modules_path (lines 1011-1016) ----
+
+    #[test]
+    fn is_node_modules_path_detects_node_modules_segment() {
+        let p = PathBuf::from("/project/node_modules/react/index.js");
+        assert!(is_node_modules_path(&p));
+    }
+
+    #[test]
+    fn is_node_modules_path_rejects_project_src() {
+        let p = PathBuf::from("/project/src/index.ts");
+        assert!(!is_node_modules_path(&p));
+    }
+
+    // ---- is_style_file / is_js_ts_extension / is_plain_css_file ----
+
+    #[test]
+    fn is_style_file_recognizes_css_scss_sass() {
+        assert!(is_style_file(Path::new("style.css")));
+        assert!(is_style_file(Path::new("theme.scss")));
+        assert!(is_style_file(Path::new("mixin.sass")));
+        assert!(!is_style_file(Path::new("index.ts")));
+    }
+
+    #[test]
+    fn is_js_ts_extension_recognizes_ts_family() {
+        assert!(is_js_ts_extension(Path::new("file.ts")));
+        assert!(is_js_ts_extension(Path::new("component.tsx")));
+        assert!(is_js_ts_extension(Path::new("module.mts")));
+        assert!(is_js_ts_extension(Path::new("module.cts")));
+        assert!(!is_js_ts_extension(Path::new("style.css")));
+        assert!(!is_js_ts_extension(Path::new("file.scss")));
+    }
+
+    // ---- should_preserve_node_modules_style_file (lines 1018-1039) ----
+
+    #[test]
+    fn should_preserve_preserves_bare_subpath_css_from_node_modules() {
+        let specifier = "bootstrap/dist/css/bootstrap.min.css";
+        let from_file = Path::new("/project/src/main.css");
+        let resolved = Path::new("/project/node_modules/bootstrap/dist/css/bootstrap.min.css");
+        assert!(should_preserve_node_modules_style_file(
+            specifier,
+            from_file,
+            resolved,
+            StyleImport::None
+        ));
+    }
+
+    #[test]
+    fn should_preserve_preserves_bare_root_css_from_style_importer() {
+        let specifier = "animate.css";
+        let from_file = Path::new("/project/src/main.scss");
+        let resolved = Path::new("/project/node_modules/animate.css/animate.min.css");
+        assert!(should_preserve_node_modules_style_file(
+            specifier,
+            from_file,
+            resolved,
+            StyleImport::None
+        ));
+    }
+
+    #[test]
+    fn should_preserve_does_not_preserve_non_style_file() {
+        let specifier = "react";
+        let from_file = Path::new("/project/src/index.ts");
+        let resolved = Path::new("/project/node_modules/react/index.js");
+        assert!(!should_preserve_node_modules_style_file(
+            specifier,
+            from_file,
+            resolved,
+            StyleImport::None
+        ));
+    }
+
+    // ---- package_usage_name_for_resolved_package (lines 1144-1153) ----
+
+    #[test]
+    fn package_usage_name_bare_specifier_uses_import_name() {
+        let specifier = "lodash";
+        let resolved = Path::new("/project/node_modules/lodash/index.js");
+        let name = package_usage_name_for_resolved_package(specifier, resolved, |_| false);
+        assert_eq!(name, Some("lodash".to_string()));
+    }
+
+    #[test]
+    fn package_usage_name_scoped_bare_specifier_uses_import_name() {
+        let specifier = "@babel/core";
+        let resolved = Path::new("/project/node_modules/@babel/core/lib/index.js");
+        let name = package_usage_name_for_resolved_package(specifier, resolved, |_| false);
+        assert_eq!(name, Some("@babel/core".to_string()));
+    }
+
+    #[test]
+    fn package_usage_name_non_node_modules_path_returns_none() {
+        let specifier = "./local";
+        let resolved = Path::new("/project/src/local.ts");
+        let name = package_usage_name_for_resolved_package(specifier, resolved, |_| false);
+        assert_eq!(name, None);
+    }
+
+    // ---- package_usage_name_for_external_bare_specifier (lines 1160-1169) ----
+
+    #[test]
+    fn external_bare_specifier_valid_package_returns_name() {
+        let result = package_usage_name_for_external_bare_specifier("react");
+        assert_eq!(result, Some("react".to_string()));
+    }
+
+    #[test]
+    fn external_bare_specifier_relative_path_returns_none() {
+        let result = package_usage_name_for_external_bare_specifier("./local");
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn external_bare_specifier_path_alias_returns_none() {
+        let result = package_usage_name_for_external_bare_specifier("@/components");
+        assert_eq!(result, None);
+    }
+
+    // ---- with_appended_extension / with_exact_extension (lines 808-876) ----
+
+    #[test]
+    fn with_appended_extension_appends_to_extensionless_path() {
+        let path = Path::new("/project/src/Button");
+        let result = with_appended_extension(path, ".ts");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            "/project/src/Button.ts"
+        );
+    }
+
+    #[test]
+    fn with_exact_extension_replaces_existing_extension() {
+        let path = Path::new("/project/src/Button.js");
+        let result = with_exact_extension(path, ".ts");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            "/project/src/Button.ts"
+        );
+    }
+
+    // ---- resolve_tsconfig_reference_path (lines 293-313) ----
+
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    #[test]
+    fn resolve_tsconfig_reference_path_directory_appends_tsconfig_json() {
+        let temp = tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("packages/ui")).unwrap();
+        let result = resolve_tsconfig_reference_path(base, "packages/ui");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            base.join("packages/ui/tsconfig.json")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+    }
+
+    #[test]
+    fn resolve_tsconfig_reference_path_explicit_json_preserved() {
+        let base = Path::new("/project");
+        let result = resolve_tsconfig_reference_path(base, "tsconfig.lib.json");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            "/project/tsconfig.lib.json"
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    #[test]
+    fn resolve_tsconfig_reference_path_extensionless_existing_file_appends_json() {
+        let temp = tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("tsconfig.lib.json"), "{}").unwrap();
+        let result = resolve_tsconfig_reference_path(base, "tsconfig.lib");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            base.join("tsconfig.lib.json")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "filesystem metadata is blocked by Miri isolation")]
+    #[test]
+    fn resolve_tsconfig_reference_path_extensionless_nonexistent_falls_back_to_tsconfig_json() {
+        let base = Path::new("/project");
+        let result = resolve_tsconfig_reference_path(base, "tsconfig.lib");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            "/project/tsconfig.lib/tsconfig.json"
+        );
+    }
+
+    // ---- package_usage_name_for_resolved_package with path alias specifier ----
+
+    #[test]
+    fn package_usage_name_path_alias_specifier_uses_resolved_package() {
+        let specifier = "@/utils";
+        let resolved = Path::new("/project/node_modules/some-pkg/utils/index.js");
+        let name = package_usage_name_for_resolved_package(specifier, resolved, |_| false);
+        assert_eq!(name, Some("some-pkg".to_string()));
+    }
+
+    // ---- glob_values_match: a stray bracket is literal text ----
+
+    #[test]
+    fn glob_values_match_stray_bracket_is_literal_text() {
+        let base = Path::new("/project");
+        let values = [serde_json::json!("[invalid/*")];
+        let source = Path::new("/project/src/index.ts");
+        assert!(!glob_values_match(base, &values, source));
+        let literal = Path::new("/project/[invalid/index.ts");
+        assert!(glob_values_match(base, &values, literal));
+    }
+
+    // ---- glob_values_match: no patterns at all returns false ----
+
+    #[test]
+    fn glob_values_match_empty_values_returns_false() {
+        let base = Path::new("/project");
+        let source = Path::new("/project/src/index.ts");
+        assert!(!glob_values_match(base, &[], source));
+    }
+
+    // ---- should_preserve: from_style flag enables preservation for bare package from scss importer ----
+
+    #[test]
+    fn should_preserve_from_style_flag_enables_preservation() {
+        let specifier = "normalize.css";
+        let from_file = Path::new("/project/src/App.vue");
+        let resolved = Path::new("/project/node_modules/normalize.css/normalize.css");
+        assert!(should_preserve_node_modules_style_file(
+            specifier,
+            from_file,
+            resolved,
+            StyleImport::Sass
+        ));
+    }
+
+    // ---- with_exact_extension: path without extension ----
+
+    #[test]
+    fn with_exact_extension_path_without_extension_does_not_add_double_ext() {
+        let path = Path::new("/project/src/Button");
+        let result = with_exact_extension(path, ".ts");
+        assert_eq!(
+            result.to_string_lossy().replace('\\', "/"),
+            "/project/src/Button.ts"
+        );
+    }
+
+    // ---- tsconfig_applies_to_file ----
+
+    /// Build a `ResolveContext` rooted at `root` with empty lookup tables and
+    /// hand it to `f`. Enough for helpers that only read tsconfigs from disk.
+    pub(super) fn with_ctx_at_root<F: FnOnce(&ResolveContext<'_>)>(root: &Path, f: F) {
+        with_ctx_at_root_and_files(root, &[], f);
+    }
+
+    /// Like `with_ctx_at_root`, with `files` registered as project modules so
+    /// that alias targets resolve to their `FileId`.
+    pub(super) fn with_ctx_at_root_and_files<F: FnOnce(&ResolveContext<'_>)>(
+        root: &Path,
+        files: &[(&Path, FileId)],
+        f: F,
+    ) {
+        let resolver = super::create_resolver(root, &[], &[]);
+        let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
+        let extensions = react_native::build_extensions(&[]);
+        let path_to_id: FxHashMap<&Path, FileId> = files.iter().copied().collect();
+        let raw_path_to_id = path_to_id.clone();
+        let workspace_roots = FxHashMap::default();
+        let condition_names = react_native::build_condition_names(&[], &[]);
+        let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
+        let tsconfig_cache = TsconfigCache::default();
+        let canonicalize_cache = CanonicalizeCache::default();
+        let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
+        let ctx = ResolveContext {
+            resolver: &resolver,
+            script_resolver: &script_resolver,
+            style_resolvers: &style_resolvers,
+            stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
+            extensions: &extensions,
+            path_to_id: &path_to_id,
+            raw_path_to_id: &raw_path_to_id,
+            workspace_roots: &workspace_roots,
+            package_manifests: &PackageManifests::default(),
+            has_deno_import_maps: false,
+            condition_names: &condition_names,
+            path_aliases: &[],
+            scoped_path_aliases: &[],
+            scss_include_paths: &[],
+            static_dir_mappings: &[],
+            framework_static_dir_mappings: &[],
+            root,
+            canonical_fallback: None,
+            tsconfig_errors: &tsconfig_errors,
+            tsconfig_cache: &tsconfig_cache,
+            canonicalize_cache: &canonicalize_cache,
+        };
+        f(&ctx);
+    }
+
+    fn write_two_sibling_packages_without_includes(root: &Path) {
+        for package in ["app", "lib"] {
+            let src = root.join("packages").join(package).join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("index.ts"), "export {};").unwrap();
+            fs::write(
+                root.join("packages").join(package).join("tsconfig.json"),
+                r#"{"compilerOptions":{}}"#,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn node_protocol_without_remapping_does_not_retry_asset_extensions() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/index.ts"), "").unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let (result, work) = crate::resolve::work::in_module_scope(|| {
+                super::resolve_specifier(
+                    ctx,
+                    &root.join("src/index.ts"),
+                    "node:path",
+                    StyleImport::None,
+                )
+            });
+            assert!(
+                matches!(result, super::ResolveResult::NpmPackage(package) if package == "node:path")
+            );
+            assert_eq!(work.oxc_resolve_calls, 1);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn node_protocol_explicit_tsconfig_asset_remapping_keeps_its_target() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src/path")).unwrap();
+        fs::write(root.join("src/index.ts"), "").unwrap();
+        fs::write(root.join("src/path.vue"), "<template />").unwrap();
+        fs::write(root.join("src/path/index.ts"), "export const unused = 1;").unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"node:path":["./src/path.vue"]}},"include":["src"]}"#,
+        )
+        .unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let attempt = super::resolve_file_with_tsconfig_fallback(
+                ctx,
+                &root.join("src/index.ts"),
+                "node:path",
+                crate::resolve::style_context::StyleLookup::Script,
+            );
+            let super::ResolveFileAttempt::Resolved { resolution, .. } = attempt else {
+                panic!("explicit node:path alias must resolve");
+            };
+            assert_eq!(
+                dunce::canonicalize(resolution.path()).unwrap(),
+                dunce::canonicalize(root.join("src/path.vue")).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn node_protocol_tsconfig_remaps_use_script_priority_and_asset_fallback() {
+        for (paths, with_modules, expected, expected_style) in [
+            (
+                r#"{"node:path":["./src/path"]}"#,
+                true,
+                "src/path/index.ts",
+                Some("src/path.css"),
+            ),
+            (
+                r#"{"node:path":["./src/path"]}"#,
+                false,
+                "src/path.vue",
+                None,
+            ),
+            (
+                r#"{"*":["./src/path"]}"#,
+                true,
+                "src/path/index.ts",
+                Some("src/path.css"),
+            ),
+            (r#"{"*":["./src/path"]}"#, false, "src/path.vue", None),
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/index.ts"), "").unwrap();
+            fs::write(root.join("src/path.vue"), "<template />").unwrap();
+            if with_modules {
+                fs::create_dir_all(root.join("src/path")).unwrap();
+                fs::write(root.join("src/path.css"), "body {}").unwrap();
+                fs::write(root.join("src/path/index.ts"), "export const used = 1;").unwrap();
+            }
+            fs::write(
+                root.join("tsconfig.json"),
+                format!(r#"{{"compilerOptions":{{"paths":{paths}}},"include":["src"]}}"#),
+            )
+            .unwrap();
+
+            with_ctx_at_root(root, |ctx| {
+                let attempt = super::resolve_file_with_tsconfig_fallback(
+                    ctx,
+                    &root.join("src/index.ts"),
+                    "node:path",
+                    crate::resolve::style_context::StyleLookup::Script,
+                );
+                let super::ResolveFileAttempt::Resolved { resolution, .. } = attempt else {
+                    panic!("node:path alias must resolve: {paths}");
+                };
+                assert_eq!(
+                    dunce::canonicalize(resolution.path()).unwrap(),
+                    dunce::canonicalize(root.join(expected)).unwrap(),
+                    "{paths}"
+                );
+
+                let (style, work) = crate::resolve::work::in_module_scope(|| {
+                    super::resolve_file_with_tsconfig_fallback(
+                        ctx,
+                        &root.join("src/index.ts"),
+                        "node:path",
+                        crate::resolve::style_context::StyleLookup::Css,
+                    )
+                });
+                let selected = match style {
+                    super::ResolveFileAttempt::Resolved { resolution, .. } => {
+                        Some(dunce::canonicalize(resolution.path()).unwrap())
+                    }
+                    super::ResolveFileAttempt::Failed { .. } => None,
+                };
+                assert_eq!(
+                    selected,
+                    expected_style.map(|path| dunce::canonicalize(root.join(path)).unwrap()),
+                    "{paths}"
+                );
+                // The broad lookup runs only when no stylesheet matches.
+                assert_eq!(work.oxc_resolve_calls, if with_modules { 1 } else { 2 });
+            });
+        }
+    }
+
+    /// Without `files` or `include`, a tsconfig must not claim a file in a sibling package.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn tsconfig_without_includes_does_not_apply_to_a_sibling_package() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_without_includes(root);
+
+        with_ctx_at_root(root, |ctx| {
+            assert!(!super::tsconfig_applies_to_file(
+                ctx,
+                &root.join("packages/lib/tsconfig.json"),
+                &root.join("packages/app/src/index.ts"),
+            ));
+        });
+    }
+
+    // ---- find_yarn_pnp_manifest_dir ----
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn yarn_pnp_manifest_dir_is_the_root_holding_pnp_cjs() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(".pnp.cjs"), "").unwrap();
+        assert_eq!(
+            super::find_yarn_pnp_manifest_dir(temp.path()).as_deref(),
+            Some(temp.path())
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn yarn_pnp_manifest_dir_is_none_without_manifest() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("package.json"), "{}").unwrap();
+        assert_eq!(super::find_yarn_pnp_manifest_dir(temp.path()), None);
+    }
+
+    /// Only `.pnp.cjs` is loadable by the resolver's PnP backend. The Yarn 2
+    /// loader name, the split data file, and the ESM loader shim must not
+    /// switch PnP on.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn yarn_pnp_manifest_dir_ignores_other_pnp_filenames() {
+        for name in [".pnp.js", ".pnp.mjs", ".pnp.data.json", ".pnp.loader.mjs"] {
+            let temp = tempdir().unwrap();
+            fs::write(temp.path().join(name), "").unwrap();
+            assert_eq!(
+                super::find_yarn_pnp_manifest_dir(temp.path()),
+                None,
+                "{name} must not enable PnP"
+            );
+        }
+    }
+
+    /// A directory sharing the manifest's name is not an install; `is_file`
+    /// rather than `exists` is what keeps this from being a false positive.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn yarn_pnp_manifest_dir_ignores_directory_named_like_manifest() {
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join(".pnp.cjs")).unwrap();
+        assert_eq!(super::find_yarn_pnp_manifest_dir(temp.path()), None);
+    }
+
+    /// Yarn writes the manifest only at the workspace root, so a nested
+    /// package root inherits it from the ancestor that holds it.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn yarn_pnp_manifest_dir_inherits_from_ancestor() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(".pnp.cjs"), "").unwrap();
+        let nested = temp.path().join("packages/app");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            super::find_yarn_pnp_manifest_dir(&nested).as_deref(),
+            Some(temp.path())
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn build_resolve_options_anchors_pnp_cwd_to_the_manifest_directory() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(".pnp.cjs"), "").unwrap();
+        let nested = temp.path().join("packages/app");
+        fs::create_dir_all(&nested).unwrap();
+
+        let options = super::build_resolve_options(&nested, &[], &[]);
+        assert!(options.yarn_pnp);
+        assert_eq!(
+            options.cwd.as_deref(),
+            Some(dunce::canonicalize(temp.path()).unwrap().as_path())
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn build_resolve_options_leaves_pnp_off_without_manifest() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("package.json"), "{}").unwrap();
+
+        let options = super::build_resolve_options(temp.path(), &[], &[]);
+        assert!(!options.yarn_pnp);
+        assert_eq!(options.cwd, None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn tsconfig_without_includes_applies_to_files_in_its_own_directory() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_without_includes(root);
+
+        with_ctx_at_root(root, |ctx| {
+            assert!(super::tsconfig_applies_to_file(
+                ctx,
+                &root.join("packages/app/tsconfig.json"),
+                &root.join("packages/app/src/index.ts"),
+            ));
+        });
+    }
+
+    /// `references` targets are joined onto the referencing directory verbatim,
+    /// so the tsconfig's own directory routinely arrives with `..` segments.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn tsconfig_without_includes_applies_through_parent_dir_segments() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_without_includes(root);
+
+        with_ctx_at_root(root, |ctx| {
+            assert!(super::tsconfig_applies_to_file(
+                ctx,
+                &root.join("packages/app/../lib/tsconfig.json"),
+                &root.join("packages/lib/src/index.ts"),
+            ));
+        });
+    }
+
+    /// A directory prefix must not match on a partial path component.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn tsconfig_without_includes_does_not_apply_to_similarly_named_sibling() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("packages/app-extra/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.ts"), "export {};").unwrap();
+        let app = root.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("tsconfig.json"), r#"{"compilerOptions":{}}"#).unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            assert!(!super::tsconfig_applies_to_file(
+                ctx,
+                &app.join("tsconfig.json"),
+                &src.join("index.ts"),
+            ));
+        });
+    }
+
+    /// An explicit `include` still wins over the directory default.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn explicit_include_still_narrows_within_the_tsconfig_directory() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("packages/app");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::create_dir_all(package.join("tools")).unwrap();
+        fs::write(package.join("src/index.ts"), "export {};").unwrap();
+        fs::write(package.join("tools/build.ts"), "export {};").unwrap();
+        fs::write(
+            package.join("tsconfig.json"),
+            r#"{"include":["src/**/*"],"compilerOptions":{}}"#,
+        )
+        .unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let tsconfig = package.join("tsconfig.json");
+            assert!(super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("src/index.ts")
+            ));
+            assert!(!super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("tools/build.ts")
+            ));
+        });
+    }
+
+    /// `exclude` is still applied when the directory default stands in for a
+    /// missing `include`.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn exclude_is_honoured_without_include() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("packages/app");
+        fs::create_dir_all(package.join("src/generated")).unwrap();
+        fs::write(package.join("src/index.ts"), "export {};").unwrap();
+        fs::write(package.join("src/generated/schema.ts"), "export {};").unwrap();
+        fs::write(
+            package.join("tsconfig.json"),
+            r#"{"exclude":["src/generated"],"compilerOptions":{}}"#,
+        )
+        .unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let tsconfig = package.join("tsconfig.json");
+            assert!(super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("src/index.ts")
+            ));
+            assert!(!super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("src/generated/schema.ts")
+            ));
+        });
+    }
+
+    /// `files` without `include` keeps its files-only semantics: a sibling in
+    /// the same directory does not fall back to the directory default.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn files_without_include_stays_files_only() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("packages/app");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(package.join("src/entry.ts"), "export {};").unwrap();
+        fs::write(package.join("src/other.ts"), "export {};").unwrap();
+        fs::write(
+            package.join("tsconfig.json"),
+            r#"{"files":["src/entry.ts"],"compilerOptions":{}}"#,
+        )
+        .unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let tsconfig = package.join("tsconfig.json");
+            assert!(super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("src/entry.ts")
+            ));
+            assert!(!super::tsconfig_applies_to_file(
+                ctx,
+                &tsconfig,
+                &package.join("src/other.ts")
+            ));
+        });
+    }
+
+    fn write_two_sibling_packages_with_lib_include(root: &Path) {
+        for package in ["app", "lib"] {
+            let src = root.join("packages").join(package).join("src");
+            fs::create_dir_all(&src).unwrap();
+        }
+        fs::write(root.join("packages/lib/src/x.ts"), "export {};").unwrap();
+        fs::write(root.join("packages/app/src/y.ts"), "export {};").unwrap();
+        fs::write(
+            root.join("packages/lib/tsconfig.json"),
+            r#"{"include":["src"],"compilerOptions":{}}"#,
+        )
+        .unwrap();
+    }
+
+    /// A referenced config that does have `include` must match when reached
+    /// through the verbatim `references` spelling. Both `./packages/lib` and
+    /// `../lib` keep their `.` and `..` segments in the joined path, and the
+    /// include globs are built from that path.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn referenced_include_matches_through_dot_and_parent_dir_spellings() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_with_lib_include(root);
+        let lib_x = root.join("packages/lib/src/x.ts");
+        let app_y = root.join("packages/app/src/y.ts");
+
+        with_ctx_at_root(root, |ctx| {
+            let via_dot = resolve_tsconfig_reference_path(root, "./packages/lib");
+            let via_parent = resolve_tsconfig_reference_path(&root.join("packages/app"), "../lib");
+            for reference in [via_dot, via_parent] {
+                assert!(reference.is_file(), "{}", reference.display());
+                assert!(
+                    super::tsconfig_applies_to_file(ctx, &reference, &lib_x),
+                    "{} should apply to packages/lib/src/x.ts",
+                    reference.display()
+                );
+                assert!(
+                    !super::tsconfig_applies_to_file(ctx, &reference, &app_y),
+                    "{} should not apply to packages/app/src/y.ts",
+                    reference.display()
+                );
+            }
+        });
+    }
+
+    /// End to end through the `references` walk: the lib config lands in the
+    /// chain for its own source file and stays out of the chain for a sibling
+    /// package's file.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn references_walk_scopes_referenced_include_to_its_directory() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_with_lib_include(root);
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"files":[],"references":[{"path":"./packages/lib"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"references":[{"path":"../lib"}],"compilerOptions":{}}"#,
+        )
+        .unwrap();
+        let lib_tsconfig = root.join("packages/lib/tsconfig.json");
+
+        with_ctx_at_root(root, |ctx| {
+            let chain_for = |from_file: &Path, first: &Path| {
+                let mut chain = Vec::new();
+                let mut seen = FxHashSet::default();
+                super::collect_local_tsconfig_chain(ctx, from_file, first, &mut chain, &mut seen);
+                chain
+                    .into_iter()
+                    .map(|path| super::normalize_path_lexically(&path))
+                    .collect::<Vec<_>>()
+            };
+
+            let root_config = root.join("tsconfig.json");
+            let app_config = root.join("packages/app/tsconfig.json");
+            let lib_x = root.join("packages/lib/src/x.ts");
+            let app_y = root.join("packages/app/src/y.ts");
+
+            assert!(chain_for(&lib_x, &root_config).contains(&lib_tsconfig));
+            assert!(chain_for(&lib_x, &app_config).contains(&lib_tsconfig));
+            assert!(!chain_for(&app_y, &root_config).contains(&lib_tsconfig));
+            assert!(!chain_for(&app_y, &app_config).contains(&lib_tsconfig));
+        });
+    }
+
+    /// A package config that extends the root config, which in turn references
+    /// the package. The `references` walk does not follow `extends`: the
+    /// merged reader of each config reads its parents. The walk stops, and
+    /// the chain holds only the nearest config.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn references_walk_visits_each_config_once_through_extends_cycle() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_two_sibling_packages_with_lib_include(root);
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"include":["src"],"references":[{"path":"packages/lib"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/lib/tsconfig.json"),
+            r#"{"extends":"../../tsconfig.json","include":["src"]}"#,
+        )
+        .unwrap();
+
+        with_ctx_at_root(root, |ctx| {
+            let chain = super::local_tsconfig_chain(ctx, &root.join("packages/lib/src/x.ts"));
+            let chain: Vec<PathBuf> = chain
+                .iter()
+                .map(|path| super::normalize_path_lexically(path))
+                .collect();
+            assert_eq!(chain, vec![root.join("packages/lib/tsconfig.json")]);
+        });
+    }
+
+    /// A cycle that ends through an absolute `references` path: the
+    /// solution config `A` (`files: []`) references `b/tsconfig.json` by
+    /// absolute path and extends `c.json`, and `b/tsconfig.json` extends
+    /// `["../tsconfig.json", "../d.json"]`. `A` does not contain the file,
+    /// so only `b`, which owns it, counts. The `paths` that `A` inherits from
+    /// `c.json` do not hide those of `b`, which takes them from `d.json`.
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn references_walk_skips_a_repeat_reached_through_an_absolute_reference() {
+        let temp = tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let root = root.as_path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let x = root.join("src/x.ts");
+        let c_target = root.join("c-target.ts");
+        let d_target = root.join("d-target.ts");
+        for file in [&x, &c_target, &d_target] {
+            fs::write(file, "export {};").unwrap();
+        }
+        let b_reference = serde_json::to_string(&root.join("b").to_string_lossy()).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            format!(
+                r#"{{"files":[],"references":[{{"path":{b_reference}}}],"extends":"./c.json"}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("b/tsconfig.json"),
+            r#"{"files":["../src/x.ts"],"extends":["../tsconfig.json","../d.json"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("c.json"),
+            r#"{"compilerOptions":{"paths":{"@shared":["./c-target.ts"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("d.json"),
+            r#"{"compilerOptions":{"paths":{"@shared":["./d-target.ts"]}}}"#,
+        )
+        .unwrap();
+
+        let files = [
+            (x.as_path(), FileId(0)),
+            (c_target.as_path(), FileId(1)),
+            (d_target.as_path(), FileId(2)),
+        ];
+        with_ctx_at_root_and_files(root, &files, |ctx| {
+            let chain: Vec<PathBuf> = super::local_tsconfig_chain(ctx, &x)
+                .iter()
+                .map(|path| super::normalize_path_lexically(path))
+                .collect();
+            assert_eq!(chain, vec![root.join("b/tsconfig.json")]);
+            assert!(matches!(
+                super::try_nearest_tsconfig_path_alias(ctx, &x, "@shared", StyleImport::None),
+                Some(super::ResolveResult::InternalModule(FileId(2)))
+            ));
+            assert!(super::matches_nearest_tsconfig_path_alias(
+                ctx, &x, "@shared"
+            ));
+        });
+    }
+}

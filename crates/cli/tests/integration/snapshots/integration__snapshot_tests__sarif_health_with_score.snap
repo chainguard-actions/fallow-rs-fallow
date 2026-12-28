@@ -1,0 +1,358 @@
+---
+source: crates/cli/tests/integration/snapshot_tests.rs
+assertion_line: 3186
+expression: redact_health_sarif_version(&json_str)
+---
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "fallow",
+          "version": "[VERSION]",
+          "informationUri": "https://github.com/fallow-rs/fallow",
+          "rules": [
+            {
+              "id": "fallow/high-cyclomatic-complexity",
+              "shortDescription": {
+                "text": "Function has high cyclomatic complexity"
+              },
+              "fullDescription": {
+                "text": "McCabe cyclomatic complexity exceeds the configured threshold. Cyclomatic complexity counts independent paths through a function (1 plus each decision point: `if`/`else`, `switch` cases, loops, ternaries, and logical operators). High scores mean the function takes many test cases to cover thoroughly. fallow also scores `<template>` blocks in Angular (`.html` and inline `@Component({ template: ... })`), Vue SFCs, Svelte, and Astro, counting dialect control-flow blocks (Angular `@if`/`@else if`/`@for`/`@case`/`@defer (when ...)` and `*ngIf`/`*ngFor`; Vue `v-if`/`v-else-if`/`v-for`; Svelte `{#if}`/`{:else if}`/`{#each}`/`{#await}`/`{#key}`; and Astro equivalents) plus ternaries and logical operators in bindings and interpolations. Top-level Svelte `{#snippet name(...)}` blocks are scored separately as `<snippet:NAME>`. Synthetic `<component>` rollups combine the highest class-method score with the template score; ranking and `--targets` use the rollup total, while JSON includes both halves under `component_rollup`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/high-cyclomatic-complexity/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/high-cognitive-complexity",
+              "shortDescription": {
+                "text": "Function has high cognitive complexity"
+              },
+              "fullDescription": {
+                "text": "SonarSource cognitive complexity exceeds the configured threshold. Cognitive complexity penalizes nesting depth and non-linear control flow (`break`, `continue`, early returns), reflecting how hard a function is to read from top to bottom. fallow also scores `<template>` blocks in Angular (`.html` and inline `@Component({ template: ... })`), Vue SFCs, Svelte, and Astro, adding nesting penalties for stacked control-flow blocks (Angular `@if`/`@for`/`@switch`, Vue `v-if`/`v-for`, Svelte `{#if}`/`{#each}`/`{#await}`). Top-level Svelte `{#snippet name(...)}` blocks are scored as separate `<snippet:NAME>` units with nesting reset to zero, so extracting nested markup into a snippet lowers the parent template's score. Synthetic `<component>` rollups combine the highest class-method score with the template score; ranking and `--targets` use the rollup total, while JSON includes both halves under `component_rollup`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/high-cognitive-complexity/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/high-crap-score",
+              "shortDescription": {
+                "text": "Function has a high CRAP score (complexity combined with low coverage)"
+              },
+              "fullDescription": {
+                "text": "The function's CRAP (Change Risk Anti-Patterns) score meets or exceeds the configured threshold. CRAP combines cyclomatic complexity with test coverage using the Savoia and Evans (2007) formula: `CC^2 * (1 - coverage/100)^3 + CC`. High scores point to complex, poorly tested functions that are risky to edit. Pass `--coverage` for exact per-function coverage; without it, fallow estimates coverage from the module graph. Applies to functions only: `<template>` and Svelte `<snippet:NAME>` units are excluded because templates have no direct line coverage and gate on cyclomatic and cognitive complexity instead."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/high-crap-score/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/long-file",
+              "shortDescription": {
+                "text": "File has more lines than the file-length threshold"
+              },
+              "fullDescription": {
+                "text": "The file exceeds the physical line limit set by `health.maxFileLines`, `--max-file-lines`, or a matching `thresholdOverrides[].maxFileLines` entry. Blank lines and comments count; a trailing newline does not. Disabled (`0`) by default. Emitted as a complexity finding with `exceeded: \"file_lines\"`, name `<file>`, `line_count`, and `max_file_lines`, gated by the `long-file` rule. In `fallow audit`, an already-long file stays inherited unless the change adds at least 5 lines, in which case it is reported as worsened."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/long-file/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/refactoring-target",
+              "shortDescription": {
+                "text": "File identified as a high-priority refactoring candidate"
+              },
+              "fullDescription": {
+                "text": "File identified as a refactoring candidate based on a weighted combination of complexity density, churn velocity, dead code ratio, fan-in (blast radius), and fan-out (coupling). Categories: urgent churn+complexity, break circular dependency, split high-impact file, remove dead code, extract complex functions, reduce coupling."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/refactoring-target/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/shallow-directory",
+              "shortDescription": {
+                "text": "Directory shows as many interface items as it hides"
+              },
+              "fullDescription": {
+                "text": "Files outside the directory import at least as many of its interface items as the directory keeps internal, with at least `health.shallowDirectories.minInterface` exported items (default 8). Interface items are module-scope functions and exported classes with methods; types, constants, enums, UI components, and package entry-point exports are excluded. Only runtime imports from non-test, non-story files count. Catalog directories (roughly one item per file), function families sharing one parameter signature, and items with roughly one external caller are skipped. Opt-in via `fallow health --shallow-directories`; does not affect the health score."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/shallow-directory/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/untested-file",
+              "shortDescription": {
+                "text": "Runtime-reachable file has no test dependency path"
+              },
+              "fullDescription": {
+                "text": "A file is reachable from runtime entry points but not from any test entry point. In the static module graph, no test imports this production file directly or transitively."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/untested-file/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/untested-export",
+              "shortDescription": {
+                "text": "Runtime-reachable export has no test dependency path"
+              },
+              "fullDescription": {
+                "text": "A value export is reachable from runtime entry points, yet no test-reachable module references it. This measures static test reachability, identifying exports exercised only through production paths."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/untested-export/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/runtime-safe-to-delete",
+              "shortDescription": {
+                "text": "Statically unused and never invoked in production"
+              },
+              "fullDescription": {
+                "text": "The function is statically unreachable in the module graph and was never called during the runtime coverage window. This is fallow's highest-confidence deletion signal."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/runtime-safe-to-delete/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/runtime-review-required",
+              "shortDescription": {
+                "text": "Statically used but never invoked in production"
+              },
+              "fullDescription": {
+                "text": "The function is reachable in the module graph (or called by tests or untracked sites) but was never invoked during the runtime coverage window. Review it manually to check whether it is seasonal, an error path, or unused."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/runtime-review-required/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/runtime-low-traffic",
+              "shortDescription": {
+                "text": "Function was invoked below the low-traffic threshold"
+              },
+              "fullDescription": {
+                "text": "The function ran in production, but at a rate below `--low-traffic-threshold` (default 0.1% of total recorded calls), making it a candidate for deprecation or removal."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/runtime-low-traffic/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/runtime-coverage-unavailable",
+              "shortDescription": {
+                "text": "Runtime coverage could not be resolved for this function"
+              },
+              "fullDescription": {
+                "text": "The function could not be matched to a V8 runtime coverage entry. Common causes include running in a worker thread (a separate V8 isolate), lazy parsing before JIT compilation, or a source map that did not resolve to this file. Treat this as missing data and do not delete code based on it."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/runtime-coverage-unavailable/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/runtime-coverage",
+              "shortDescription": {
+                "text": "Runtime coverage gave no verdict for this function"
+              },
+              "fullDescription": {
+                "text": "A runtime coverage finding with an `unknown` verdict that no specific `runtime-*` rule covers. This happens when runtime coverage does not produce a known verdict, such as when a newer coverage collector emits a verdict this version of fallow does not recognize. Functions with an `active` verdict are not reported."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/runtime-coverage/",
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
+              "id": "fallow/coverage-intelligence-risky-change",
+              "shortDescription": {
+                "text": "Changed hot path combines high CRAP and low test coverage"
+              },
+              "fullDescription": {
+                "text": "A changed function is a hot path in production, has low test coverage, and exceeds the CRAP threshold. Add focused tests or split the change before merging."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/coverage-intelligence-risky-change/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/coverage-intelligence-delete",
+              "shortDescription": {
+                "text": "Static and runtime evidence indicate code can be deleted"
+              },
+              "fullDescription": {
+                "text": "Code that is statically unused, never called in runtime coverage, and unreachable from tests, making it a high-confidence deletion candidate."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/coverage-intelligence-delete/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/coverage-intelligence-review",
+              "shortDescription": {
+                "text": "Cold reachable uncovered code needs owner review"
+              },
+              "fullDescription": {
+                "text": "Code that is statically reachable, never called in runtime coverage, uncovered by tests, and missing an active owner. Assign an owner to review it before modifying or deleting it."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/coverage-intelligence-review/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/coverage-intelligence-refactor",
+              "shortDescription": {
+                "text": "Hot covered code has high CRAP and should be refactored carefully"
+              },
+              "fullDescription": {
+                "text": "Hot production code that has test coverage but still exceeds the CRAP threshold. Refactor in small steps while keeping behavior intact."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/coverage-intelligence-refactor/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/css-token-drift",
+              "shortDescription": {
+                "text": "CSS or CSS-in-JS hardcoded styling value bypasses the design token system"
+              },
+              "fullDescription": {
+                "text": "A styling value bypasses the project's design token system, such as a Tailwind arbitrary value or raw hex color. Defaults to `warn` and does not fail `fallow audit` unless `rules.css-token-drift` is set to `error`. Verify the value and replace it with a scale token where appropriate."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/css-token-drift/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/css-duplicate-block",
+              "shortDescription": {
+                "text": "CSS or CSS-in-JS declaration block is duplicated across rules"
+              },
+              "fullDescription": {
+                "text": "Identical CSS or CSS-in-JS declaration blocks appear under multiple selectors and can often be consolidated. Defaults to `warn` and does not fail `fallow audit` unless `rules.css-duplicate-block` is set to `error`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/css-duplicate-block/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/css-selector-complexity",
+              "shortDescription": {
+                "text": "CSS selector, nesting, or important usage is structurally complex"
+              },
+              "fullDescription": {
+                "text": "A CSS or CSS-in-JS rule exceeds the threshold for selector specificity, selector complexity, nesting depth, or `!important` usage. Defaults to `warn` and does not fail `fallow audit` unless `rules.css-selector-complexity` is set to `error`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/css-selector-complexity/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/css-dead-surface",
+              "shortDescription": {
+                "text": "CSS or CSS-in-JS surface appears unused"
+              },
+              "fullDescription": {
+                "text": "A style rule appears unused in the project, such as a scoped single-file component class referenced nowhere in its component. Defaults to `warn` and does not fail `fallow audit` unless `rules.css-dead-surface` is set to `error`. Check for dynamic class references before deleting."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/css-dead-surface/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/css-broken-reference",
+              "shortDescription": {
+                "text": "CSS or CSS-in-JS reference resolves to no stylesheet definition"
+              },
+              "fullDescription": {
+                "text": "A class name or `@keyframes` reference has no matching stylesheet definition in the project. Defaults to `warn` and does not fail `fallow audit` unless `rules.css-broken-reference` is set to `error`. Check for external stylesheets or CSS-in-JS definitions before changing it."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/css-broken-reference/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "fallow/high-cyclomatic-complexity",
+          "level": "warning",
+          "message": {
+            "text": "'processData' has cyclomatic complexity 25 (threshold: 20)"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/complex.ts"
+                },
+                "region": {
+                  "startLine": 42,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "tools.fallow.fingerprint/v1": "54e888ce58a4a0a8",
+            "primaryLocationLineHash/v1": "54e888ce58a4a0a8"
+          }
+        },
+        {
+          "ruleId": "fallow/high-cognitive-complexity",
+          "level": "warning",
+          "message": {
+            "text": "'processData' has cognitive complexity 30 (threshold: 15)"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/complex.ts"
+                },
+                "region": {
+                  "startLine": 42,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "tools.fallow.fingerprint/v1": "9ae3e78b02e6a2a2",
+            "primaryLocationLineHash/v1": "9ae3e78b02e6a2a2"
+          }
+        }
+      ]
+    }
+  ]
+}

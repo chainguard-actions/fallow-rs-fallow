@@ -1,0 +1,2089 @@
+//! `--format github-summary`: GitHub Actions job-summary markdown, written
+//! by workflows as `fallow ... --format github-summary >> "$GITHUB_STEP_SUMMARY"`.
+//!
+//! Like the annotations renderer, this is value-driven over the `--format
+//! json` envelope, which keeps `fallow report --from` output byte-identical
+//! to the direct format run.
+
+#[path = "github_summary_check_sections.rs"]
+mod check_sections;
+use check_sections::check_sections_core;
+#[path = "github_summary_comments.rs"]
+mod comment_sections;
+#[path = "github_summary_component_health.rs"]
+mod component_health;
+#[path = "github_summary_fix.rs"]
+mod fix_summary;
+#[path = "github_summary_frameworks.rs"]
+mod frameworks;
+#[path = "github_summary_health_runtime.rs"]
+mod health_runtime;
+#[path = "github_summary_runtime_footer.rs"]
+mod runtime_footer;
+use frameworks::check_sections_frameworks_and_hygiene;
+
+pub use fix_summary::render_fix_summary;
+
+use comment_sections::{
+    duplication_comment_sections, gate_failed_on_unlisted_finding, health_comment_sections,
+    remaining_functions_above,
+};
+use component_health::{component_shape_sections, prop_drilling_section};
+use health_runtime::{has_runtime_rows, render_health_with_runtime};
+use runtime_footer::health_runtime_footer;
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::ExitCode;
+
+use fallow_output::{
+    MutationCiView, MutationHeading, markdown_code_span, markdown_table_code_span,
+    markdown_table_prose, markdown_table_text, render_mutation_section,
+};
+use fallow_types::output_dead_code::caveat_labels_for_tokens;
+use serde_json::Value;
+
+use super::github::{PathRebase, arr, b, fmt_num, num, resolve_render_options, s, u};
+use super::github_annotations::EnvelopeKind;
+use crate::report::sink::outln;
+#[path = "github_summary_audit.rs"]
+mod audit;
+use audit::render_audit_summary;
+#[path = "github_summary_combined.rs"]
+mod combined;
+use combined::render_combined_summary;
+
+#[path = "github_summary_architecture.rs"]
+mod architecture_sections;
+use architecture_sections::check_sections_architecture;
+#[path = "github_summary_catalog.rs"]
+mod catalog_sections;
+use catalog_sections::check_sections_catalog;
+
+const DEAD_CODE_DOCS: &str = "https://fallow.tools/docs/explanations/dead-code/";
+const RULES_DOCS: &str = "https://fallow.tools/docs/rules/";
+const HEALTH_DOCS: &str = "https://fallow.tools/docs/explanations/health/";
+const DUPLICATION_DOCS: &str = "https://fallow.tools/docs/explanations/duplication/";
+const SUPPRESSION_DOCS: &str = "https://fallow.tools/docs/configuration/suppression/";
+
+/// Environment-derived context for the combined view's duplication file links.
+#[derive(Debug, Default, Clone)]
+pub struct LinkContext {
+    /// Repo-root path prefix for link targets (empty or `dir/` with a
+    /// trailing slash).
+    pub prefix: String,
+    /// `owner/repo`; links render as plain code when empty.
+    pub repo: String,
+    /// Head commit SHA; links render as plain code when empty.
+    pub sha: String,
+}
+
+impl LinkContext {
+    /// Resolve from the workflow environment plus the path-rebase offset.
+    #[must_use]
+    fn from_env(rebase: &PathRebase) -> Self {
+        let env = |primary: &str, fallback: &str| {
+            std::env::var(primary)
+                .or_else(|_| std::env::var(fallback))
+                .unwrap_or_default()
+        };
+        let prefix = match rebase {
+            PathRebase::None => String::new(),
+            PathRebase::Prefix(prefix) => format!("{prefix}/"),
+        };
+        Self {
+            prefix,
+            repo: env("GH_REPO", "GITHUB_REPOSITORY"),
+            sha: env("PR_HEAD_SHA", "GITHUB_SHA"),
+        }
+    }
+}
+
+/// Render and print the job-summary markdown for one envelope.
+pub(crate) fn print_summary(kind: EnvelopeKind, envelope: &Value, root: &Path) -> ExitCode {
+    print_summary_with_mutation(kind, envelope, root, None)
+}
+
+/// [`print_summary`] with the mutation section of a saved render, after the
+/// per-kind body and before the config patterns.
+pub(crate) fn print_summary_with_mutation(
+    kind: EnvelopeKind,
+    envelope: &Value,
+    root: &Path,
+    mutation: Option<&MutationCiView>,
+) -> ExitCode {
+    let options = resolve_render_options(root);
+    let links = LinkContext::from_env(&options.rebase);
+    outln!("{}", render_summary(kind, envelope, &links));
+    if let Some(view) = mutation {
+        outln!("");
+        outln!(
+            "{}",
+            render_mutation_section(view, MutationHeading::Summary)
+        );
+    }
+    // The unmatched config patterns follow the findings, as in `--format
+    // markdown`. The section reads the envelope, so a live summary and one
+    // from `fallow report --from` list the same patterns.
+    if let Some(section) = crate::report::config_pattern_text::markdown_section(
+        &crate::report::config_pattern_text::envelope_diagnostics(envelope),
+    ) {
+        outln!("{section}");
+    }
+    // Appended rather than folded into each per-kind renderer: the verdict is
+    // one fact about the run, not a section of the report, and every kind
+    // reports it the same way.
+    if let Some(line) = crate::report::gate_outcome_text::summary_line(envelope) {
+        outln!("");
+        outln!("{line}");
+    }
+    // Same reasoning, one fact further: whether the run did what it was asked
+    // belongs beside what it concluded, not inside a per-kind section.
+    if let Some(line) = crate::report::request_outcome_text::summary_line(envelope) {
+        outln!("");
+        outln!("{line}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Render the fix envelope's job summary directly from `fallow fix`. The fix
+/// envelope has no `kind` field; `fallow report --from` reaches the same
+/// renderer via [`EnvelopeKind::Fix`] (resolved by field detection), while the
+/// live `fallow fix` command calls this entry point.
+pub(crate) fn print_fix_summary(envelope: &Value, root: &Path) -> ExitCode {
+    print_summary(EnvelopeKind::Fix, envelope, root)
+}
+
+/// Pure renderer, dispatching on the envelope family.
+#[must_use]
+pub fn render_summary(kind: EnvelopeKind, envelope: &Value, links: &LinkContext) -> String {
+    with_summary_path_prefix(&links.prefix, || match kind {
+        EnvelopeKind::DeadCode | EnvelopeKind::Architecture => render_check_summary(envelope),
+        EnvelopeKind::Duplication => render_duplication_summary(envelope),
+        EnvelopeKind::Health => render_health_summary(envelope),
+        EnvelopeKind::Audit => render_audit_summary(envelope),
+        EnvelopeKind::Security => render_security_summary(envelope),
+        EnvelopeKind::Combined => render_combined_summary(envelope, links),
+        EnvelopeKind::Fix => render_fix_summary(envelope),
+    })
+}
+
+// Number and path formats.
+
+/// Round to one decimal place and omit a trailing `.0`.
+fn pct(value: f64) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    fmt_num(&serde_json::json!(rounded))
+}
+
+/// Show the sign for a nonzero value. Show zero as `0.0`.
+fn signed(value: f64) -> String {
+    if value > 0.0 {
+        format!("+{}", pct(value))
+    } else if value < 0.0 {
+        pct(value)
+    } else {
+        "0.0".to_owned()
+    }
+}
+
+fn opt_f(value: &Value, key: &str) -> Option<f64> {
+    value.get(key).and_then(Value::as_f64)
+}
+
+fn f_or_zero(value: &Value, key: &str) -> f64 {
+    opt_f(value, key).unwrap_or_default()
+}
+
+use github_summary_audit_rows::{display_summary_path, with_summary_path_prefix};
+
+fn plural_n(n: usize, word: &str) -> String {
+    let suffix = if n == 1 { "" } else { "s" };
+    format!("{n} {word}{suffix}")
+}
+
+fn str_or<'v>(value: &'v Value, key: &str, default: &'v str) -> &'v str {
+    value.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+/// Append the line number if present, including zero.
+fn path_line(item: &Value) -> String {
+    let path = display_summary_path(s(item, "path"));
+    match item.get("line").filter(|line| !line.is_null()) {
+        Some(line) => markdown_table_code_span(&format!("{path}:{}", fmt_num(line))),
+        None => markdown_table_code_span(&path),
+    }
+}
+
+/// Escaped code-span table cell for an untrusted envelope string.
+fn code_cell(item: &Value, key: &str) -> String {
+    markdown_table_code_span(s(item, key))
+}
+
+/// Escaped code-span table cell for a file path, normalized through the shared
+/// summary path privacy guard.
+fn path_cell(item: &Value, key: &str) -> String {
+    markdown_table_code_span(&display_summary_path(s(item, key)))
+}
+
+/// The italic caveat marker appended inside a dead-code table cell when the
+/// verdict behind the row rests on a file this run never fully read. Empty when
+/// the finding carries no `reachability_caveats[]`, so a clean run's summary is
+/// byte-identical to what it was before this hedge existed.
+///
+/// The job summary is where a reviewer decides what to delete, so the row that
+/// names the finding is the row that has to carry the qualifier. It rides
+/// inside an existing cell rather than in a new column: adding a column would
+/// change every table's shape, including the rows that carry no caveat.
+fn caveat_cell_suffix(item: &Value) -> String {
+    caveat_labels_for_tokens(arr(item, "reachability_caveats").filter_map(Value::as_str))
+        .map_or_else(String::new, |labels| {
+            format!(" *(caveat: {})*", markdown_table_text(&labels))
+        })
+}
+
+/// `` `path:line` `` cell with the audit-flavor path shortening.
+fn rel_path_line_cell(item: &Value, path_key: &str) -> String {
+    markdown_table_code_span(&format!(
+        "{}:{}",
+        display_summary_path(s(item, path_key)),
+        num(item, "line")
+    ))
+}
+
+fn backtick_join(item: &Value, key: &str) -> String {
+    arr(item, key)
+        .filter_map(Value::as_str)
+        .map(markdown_table_code_span)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// Dead-code category table (shared by check summary and combined breakdown).
+// Labels, result keys, and finding codes come from the finding registry.
+
+const DEAD_CODE_CATEGORIES: &[(&str, &str, &str)] = &[
+    ("Prop drilling", "prop_drilling_chains", "prop-drilling"),
+    ("Thin wrappers", "thin_wrappers", "thin-wrapper"),
+    (
+        "Duplicate prop shapes",
+        "duplicate_prop_shapes",
+        "duplicate-prop-shape",
+    ),
+    ("Unused files", "unused_files", "unused-file"),
+    ("Unused exports", "unused_exports", "unused-export"),
+    ("Unused types", "unused_types", "unused-type"),
+    (
+        "Private type leaks",
+        "private_type_leaks",
+        "private-type-leak",
+    ),
+    (
+        "Deprecated exports in use",
+        "deprecated_exports_in_use",
+        "deprecated-export-in-use",
+    ),
+    (
+        "Unused dependencies",
+        "unused_dependencies",
+        "unused-dependency",
+    ),
+    (
+        "Unused devDependencies",
+        "unused_dev_dependencies",
+        "unused-dev-dependency",
+    ),
+    (
+        "Unused optionalDependencies",
+        "unused_optional_dependencies",
+        "unused-optional-dependency",
+    ),
+    (
+        "Unused enum members",
+        "unused_enum_members",
+        "unused-enum-member",
+    ),
+    (
+        "Unused class members",
+        "unused_class_members",
+        "unused-class-member",
+    ),
+    (
+        "Unused store members",
+        "unused_store_members",
+        "unused-store-member",
+    ),
+    (
+        "Unused namespace members",
+        "unused_namespace_members",
+        "unused-namespace-member",
+    ),
+    (
+        "Unused protected class members",
+        "unused_protected_class_members",
+        "unused-protected-class-member",
+    ),
+    ("Namespace escapes", "namespace_escapes", "namespace-escape"),
+    ("Test-only exports", "test_only_exports", "test-only-export"),
+    ("Low-signal tests", "low_signal_tests", "low-signal-test"),
+    (
+        "Unresolved imports",
+        "unresolved_imports",
+        "unresolved-import",
+    ),
+    (
+        "Unlisted dependencies",
+        "unlisted_dependencies",
+        "unlisted-dependency",
+    ),
+    ("Unlisted binaries", "unlisted_binaries", "unlisted-binary"),
+    ("Duplicate exports", "duplicate_exports", "duplicate-export"),
+    (
+        "Duplicate export aliases",
+        "duplicate_export_aliases",
+        "duplicate-export-alias",
+    ),
+    (
+        "Circular dependencies",
+        "circular_dependencies",
+        "circular-dependency",
+    ),
+    ("Re-export cycles", "re_export_cycles", "re-export-cycle"),
+    ("Package cycles", "package_cycles", "package-cycle"),
+    (
+        "Boundary violations",
+        "boundary_violations",
+        "boundary-violation",
+    ),
+    (
+        "Boundary coverage",
+        "boundary_coverage_violations",
+        "boundary-coverage",
+    ),
+    (
+        "Boundary calls",
+        "boundary_call_violations",
+        "boundary-call-violation",
+    ),
+    ("Policy violations", "policy_violations", "policy-violation"),
+    (
+        "Invalid client exports",
+        "invalid_client_exports",
+        "invalid-client-export",
+    ),
+    (
+        "Mixed client/server barrels",
+        "mixed_client_server_barrels",
+        "mixed-client-server-barrel",
+    ),
+    (
+        "Misplaced directives",
+        "misplaced_directives",
+        "misplaced-directive",
+    ),
+    (
+        "Unused server actions",
+        "unused_server_actions",
+        "unused-server-action",
+    ),
+    ("Route collisions", "route_collisions", "route-collision"),
+    (
+        "Dynamic segment conflicts",
+        "dynamic_segment_name_conflicts",
+        "dynamic-segment-name-conflict",
+    ),
+    (
+        "Unrendered components",
+        "unrendered_components",
+        "unrendered-component",
+    ),
+    (
+        "Unused component props",
+        "unused_component_props",
+        "unused-component-prop",
+    ),
+    (
+        "Absent optional component props",
+        "absent_component_props",
+        "absent-component-prop",
+    ),
+    (
+        "Constant parameters",
+        "constant_parameters",
+        "constant-parameter",
+    ),
+    (
+        "Unused component emits",
+        "unused_component_emits",
+        "unused-component-emit",
+    ),
+    (
+        "Unused component inputs",
+        "unused_component_inputs",
+        "unused-component-input",
+    ),
+    (
+        "Unused component outputs",
+        "unused_component_outputs",
+        "unused-component-output",
+    ),
+    (
+        "Unused Svelte events",
+        "unused_svelte_events",
+        "unused-svelte-event",
+    ),
+    (
+        "Unused Effect layers",
+        "unused_effect_layers",
+        "unused-effect-layer",
+    ),
+    (
+        "Unused tagged errors",
+        "unused_tagged_errors",
+        "unused-tagged-error",
+    ),
+    (
+        "Unproduced catch tags",
+        "unproduced_catch_tags",
+        "unproduced-catch-tag",
+    ),
+    (
+        "Unprovided injects",
+        "unprovided_injects",
+        "unprovided-inject",
+    ),
+    (
+        "Unused load data keys",
+        "unused_load_data_keys",
+        "unused-load-data-key",
+    ),
+    (
+        "Type-only dependencies",
+        "type_only_dependencies",
+        "type-only-dependency",
+    ),
+    (
+        "Test-only dependencies",
+        "test_only_dependencies",
+        "test-only-dependency",
+    ),
+    (
+        "Dev dependencies used in production",
+        "dev_dependencies_in_production",
+        "dev-dependency-in-production",
+    ),
+    (
+        "Stale suppressions",
+        "stale_suppressions",
+        "stale-suppression",
+    ),
+    (
+        "Unused catalog entries",
+        "unused_catalog_entries",
+        "unused-catalog-entry",
+    ),
+    (
+        "Empty catalog groups",
+        "empty_catalog_groups",
+        "empty-catalog-group",
+    ),
+    (
+        "Unresolved catalog references",
+        "unresolved_catalog_references",
+        "unresolved-catalog-reference",
+    ),
+    (
+        "Unused dependency overrides",
+        "unused_dependency_overrides",
+        "unused-dependency-override",
+    ),
+    (
+        "Misconfigured dependency overrides",
+        "misconfigured_dependency_overrides",
+        "misconfigured-dependency-override",
+    ),
+];
+
+/// Rule page of a finding code.
+fn rule_page(code: &str) -> String {
+    format!("{RULES_DOCS}{code}/")
+}
+
+fn dead_code_category_table(env: &Value) -> String {
+    DEAD_CODE_CATEGORIES
+        .iter()
+        .filter_map(|(name, key, code)| {
+            let n = arr(env, key)
+                .filter(|item| {
+                    !fallow_types::results::ERROR_ONLY_RESULT_KEYS.contains(key)
+                        || s(item, "effective_severity") == "error"
+                })
+                .count();
+            (n > 0).then(|| format!("| [{name}]({}) | {n} |", rule_page(code)))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Check summary
+// ---------------------------------------------------------------------------
+
+struct SectionSpec {
+    name: &'static str,
+    key: &'static str,
+    header: &'static str,
+    row: fn(&Value) -> String,
+}
+
+fn render_check_section(env: &Value, spec: &SectionSpec) -> String {
+    // The job summary is one flat document, so its rows follow the flat path
+    // order of the live render. A saved `--group-by` envelope lists its items
+    // group by group, and `report --from` flattens them in that order. The sort
+    // gives both renders one order. The serialized item breaks ties, so the
+    // order is total and does not depend on the input order.
+    let items = rows_in_path_order(env, spec.key);
+    let n = items.len();
+    if n == 0 {
+        return String::new();
+    }
+    let rows = items
+        .iter()
+        .take(CHECK_SECTION_ROW_LIMIT)
+        .map(|item| (spec.row)(item))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if n > CHECK_SECTION_ROW_LIMIT {
+        format!(
+            "\n\n> {} more - run `fallow` locally for the full list",
+            n - CHECK_SECTION_ROW_LIMIT
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "\n<details><summary><strong>{} ({n})</strong></summary>\n\n{}{rows}{tail}\n\n</details>\n",
+        spec.name, spec.header,
+    )
+}
+
+/// Rows a check section renders before it prints the count of the rest.
+const CHECK_SECTION_ROW_LIMIT: usize = 25;
+
+/// The items of `key` in (path, line, serialized item) order.
+///
+/// Path and line are read once per item, not once per comparison. The
+/// serialized item only breaks a tie on path and line, and only for the tie
+/// groups that reach the rendered rows, because serializing is costly and
+/// the rows past [`CHECK_SECTION_ROW_LIMIT`] are only counted.
+fn rows_in_path_order<'a>(env: &'a Value, key: &str) -> Vec<&'a Value> {
+    let mut keyed: Vec<(Option<&str>, Option<u64>, &Value)> = arr(env, key)
+        .map(|item| {
+            (
+                row_sort_path(item),
+                item.get("line").and_then(Value::as_u64),
+                item,
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    let mut start = 0;
+    for run in keyed.chunk_by_mut(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        if start >= CHECK_SECTION_ROW_LIMIT {
+            break;
+        }
+        if run.len() > 1 {
+            run.sort_by_cached_key(|(_, _, item)| item.to_string());
+        }
+        start += run.len();
+    }
+    keyed.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// The path a dead-code row sorts on: `path`, the source file of a boundary
+/// violation, or the first file of a cycle. Rows with none (a duplicate export
+/// or an unlisted dependency) sort on the serialized item, which starts with
+/// the name.
+fn row_sort_path(item: &Value) -> Option<&str> {
+    item.get("path")
+        .or_else(|| item.get("from_path"))
+        .or_else(|| item.get("files").and_then(|files| files.get(0)))
+        .and_then(Value::as_str)
+}
+
+fn check_workspace_context(item: &Value) -> String {
+    let workspaces = backtick_join(item, "used_in_workspaces");
+    if !workspaces.is_empty() {
+        return workspaces;
+    }
+    let declaring = backtick_join(item, "declared_and_imported_in");
+    if declaring.is_empty() {
+        String::new()
+    } else {
+        format!("declared and imported in {declaring}")
+    }
+}
+
+/// Shared by the enum, class, and store member sections. `caveat_cell_suffix`
+/// renders nothing for an array the analysis pass does not stamp, so the three
+/// sections stay correct without each knowing which set it belongs to, and a
+/// future array that starts carrying caveats needs no change here.
+fn member_row(it: &Value) -> String {
+    format!(
+        "| {} | {} | {} | {}{} |",
+        path_cell(it, "path"),
+        num(it, "line"),
+        code_cell(it, "parent_name"),
+        code_cell(it, "member_name"),
+        caveat_cell_suffix(it),
+    )
+}
+
+fn plain_join(item: &Value, key: &str, separator: &str) -> String {
+    arr(item, key)
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn path_line_cell(it: &Value) -> String {
+    rel_path_line_cell(it, "path")
+}
+
+fn component_detail_row(it: &Value, detail_key: &str) -> String {
+    format!(
+        "| {} | {} | {} |",
+        path_line_cell(it),
+        code_cell(it, "component_name"),
+        code_cell(it, detail_key),
+    )
+}
+
+fn package_row(it: &Value) -> String {
+    format!("| {} |", code_cell(it, "package_name"))
+}
+
+fn stale_suppression_description(it: &Value) -> String {
+    check_sections::stale_suppression_description(it)
+}
+
+fn check_tips(env: &Value) -> String {
+    let fixable = arr(env, "unused_exports").count()
+        + arr(env, "unused_dependencies").count()
+        + arr(env, "unused_enum_members").count();
+    let mut tips = String::from("\n\n> [!TIP]\n");
+    if fixable > 0 {
+        tips.push_str("> Run `fallow fix --dry-run` to preview safe auto-fixes.\n");
+    }
+    if arr(env, "unused_exports").count() > 0 {
+        let _ = writeln!(
+            tips,
+            "> Intentionally public? Add [`/** @public */`]({SUPPRESSION_DOCS}) above exports to preserve them."
+        );
+    }
+    let _ = write!(
+        tips,
+        "> Add [`// fallow-ignore-next-line`]({SUPPRESSION_DOCS}) above a line to suppress a specific finding."
+    );
+    tips
+}
+
+fn render_check_summary(env: &Value) -> String {
+    let total_findings = u(env, "total_findings");
+    if total_findings == 0 {
+        return "## Fallow codebase report\n\n> [!NOTE]\n> **No findings found**".to_owned();
+    }
+    let mut sections = String::new();
+    for group in [
+        check_sections_core(),
+        check_sections_architecture(),
+        check_sections_frameworks_and_hygiene(),
+        check_sections_catalog(),
+    ] {
+        for spec in &group {
+            sections.push_str(&render_check_section(env, spec));
+        }
+    }
+    sections.push_str(&prop_drilling_section(env));
+    sections.push_str(&component_shape_sections(env));
+    let suffix = if total_findings == 1 { "" } else { "s" };
+    format!(
+        "## Fallow codebase report\n\n> [!WARNING]\n> **{total_findings} finding{suffix}** found\n\n| Category | Count |\n|----------|------:|\n{}\n\n---\n{sections}{}",
+        dead_code_category_table(env),
+        check_tips(env),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Duplication summary
+// ---------------------------------------------------------------------------
+
+fn duplication_family_entry(family: &Value) -> String {
+    let files: Vec<String> = arr(family, "files")
+        .filter_map(Value::as_str)
+        .map(|file| markdown_code_span(&display_summary_path(file)))
+        .collect();
+    let shown = files[..files.len().min(3)].join(", ");
+    let more = if files.len() > 3 {
+        format!(" (+{} more)", files.len() - 3)
+    } else {
+        String::new()
+    };
+    let mut entry = format!(
+        "- **{shown}{more}** - {} lines, {} groups",
+        num(family, "total_duplicated_lines"),
+        arr(family, "groups").count(),
+    );
+    if let Some(best_group) = best_clone_group(family)
+        && arr(best_group, "instances").next().is_some()
+    {
+        let locations = arr(best_group, "instances")
+            .map(instance_location)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(entry, "\n  - {locations}");
+    }
+    if arr(family, "suggestions").next().is_some() {
+        let suggestions = arr(family, "suggestions")
+            .map(|suggestion| {
+                format!(
+                    "  - {} (~{} lines)",
+                    markdown_table_prose(s(suggestion, "description")),
+                    num(suggestion, "estimated_savings"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = write!(entry, "\n{suggestions}");
+    }
+    entry
+}
+
+fn instance_location(instance: &Value) -> String {
+    markdown_code_span(&format!(
+        "{}:{}-{}",
+        display_summary_path(s(instance, "file")),
+        num(instance, "start_line"),
+        num(instance, "end_line"),
+    ))
+}
+
+type CloneGroupJsonRankKey = (
+    std::cmp::Reverse<u128>,
+    std::cmp::Reverse<u64>,
+    std::cmp::Reverse<u64>,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<u64>,
+    String,
+    u64,
+);
+
+fn clone_group_rank_key(group: &Value) -> CloneGroupJsonRankKey {
+    const WEIGHTS: [u64; 9] = [
+        1_000_000_000,
+        1_047_319_732,
+        1_075_000_000,
+        1_094_639_463,
+        1_109_873_014,
+        1_122_319_732,
+        1_132_843_281,
+        1_141_959_195,
+        1_150_000_000,
+    ];
+    let spread = u(group, "spread");
+    let token_count = u(group, "token_count");
+    let instances: Vec<&Value> = arr(group, "instances").collect();
+    let first = instances
+        .iter()
+        .min_by_key(|instance| (s(instance, "file").to_string(), u(instance, "start_line")));
+    let weight = WEIGHTS[usize::try_from(spread.min(8)).unwrap_or(8)];
+    let score = u128::from(token_count)
+        .saturating_mul(u128::try_from(instances.len()).unwrap_or(u128::MAX))
+        .saturating_mul(u128::from(weight));
+    (
+        std::cmp::Reverse(score),
+        std::cmp::Reverse(spread),
+        std::cmp::Reverse(token_count),
+        std::cmp::Reverse(instances.len()),
+        std::cmp::Reverse(u(group, "line_count")),
+        first.map_or_else(String::new, |instance| s(instance, "file").to_string()),
+        first.map_or(0, |instance| u(instance, "start_line")),
+    )
+}
+
+/// Reapply the engine's canonical clone ranking from public JSON fields.
+fn sorted_clone_groups(env: &Value) -> Vec<&Value> {
+    let mut groups: Vec<&Value> = arr(env, "clone_groups").collect();
+    groups.sort_by_cached_key(|group| clone_group_rank_key(group));
+    groups
+}
+
+fn best_clone_group(family: &Value) -> Option<&Value> {
+    arr(family, "groups").min_by_key(|group| clone_group_rank_key(group))
+}
+
+type CloneFamilyJsonRankKey = (bool, Option<CloneGroupJsonRankKey>, Vec<String>);
+
+fn clone_family_rank_key(family: &Value) -> CloneFamilyJsonRankKey {
+    let best_group = best_clone_group(family).map(clone_group_rank_key);
+    let files = arr(family, "files")
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    (best_group.is_none(), best_group, files)
+}
+
+fn sorted_clone_families(env: &Value) -> Vec<&Value> {
+    let mut families: Vec<&Value> = arr(env, "clone_families").collect();
+    families.sort_by_cached_key(|family| clone_family_rank_key(family));
+    families
+}
+
+/// What the measured corpus holds, which is what the headline beside this block
+/// counts: the entries that reached the envelope plus the ones a presentation
+/// cap such as `--top` withheld before it got here.
+///
+/// `clone_groups_omitted` / `clone_families_omitted` are `0` on an untruncated
+/// run, so this is the plain array length in the common case.
+fn duplication_corpus_total(env: &Value, listed: usize, omitted_key: &str) -> usize {
+    listed.saturating_add(u(env, omitted_key) as usize)
+}
+
+/// Name what this listing does not show, so the corpus total in the headline is
+/// never read as the size of the list below it.
+///
+/// `withheld` is measured against the corpus, not against the envelope array:
+/// two caps stack here, `--top` before the envelope was built and this block's
+/// own display limit after, and a reader who acts on the listing needs the
+/// total of both. Empty when the listing is complete, which keeps an
+/// untruncated run's summary byte-identical.
+fn duplication_omission_tail(withheld: usize, capped_by_top: usize, noun: &str) -> String {
+    if withheld == 0 {
+        return String::new();
+    }
+    if capped_by_top == 0 {
+        return format!("\n- *... and {withheld} more {noun}*");
+    }
+    format!(
+        "\n- *... and {withheld} more {noun}, {capped_by_top} of them withheld by a display limit before this report*"
+    )
+}
+
+fn duplication_details(env: &Value) -> String {
+    let families = sorted_clone_families(env);
+    if families.is_empty() {
+        let groups = sorted_clone_groups(env);
+        let rows = groups
+            .iter()
+            .take(20)
+            .map(|group| {
+                let locations = arr(group, "instances")
+                    .map(instance_location)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "- **{} lines, {} tokens**, {locations}",
+                    num(group, "line_count"),
+                    num(group, "token_count"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Subtract what this listing actually rendered, not the display limit:
+        // a `--top` below the limit leaves fewer rows than 20, and measuring
+        // the withholding against the limit would under-report it.
+        let total = duplication_corpus_total(env, groups.len(), "clone_groups_omitted");
+        let tail = duplication_omission_tail(
+            total.saturating_sub(groups.len().min(20)),
+            u(env, "clone_groups_omitted") as usize,
+            "groups",
+        );
+        format!("{rows}{tail}")
+    } else {
+        let entries = families
+            .iter()
+            .take(15)
+            .map(|family| duplication_family_entry(family))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let total = duplication_corpus_total(env, families.len(), "clone_families_omitted");
+        let tail = duplication_omission_tail(
+            total.saturating_sub(families.len().min(15)),
+            u(env, "clone_families_omitted") as usize,
+            "families",
+        );
+        format!("**Clone Families ({total})**\n\n{entries}{tail}")
+    }
+}
+
+#[must_use]
+fn render_duplication_summary(env: &Value) -> String {
+    let body = render_clone_summary(env);
+    let comments = duplication_comment_sections(env);
+    if comments.is_empty() {
+        body
+    } else {
+        format!("{body}\n{}", comments.trim_end())
+    }
+}
+
+fn render_clone_summary(env: &Value) -> String {
+    let stats = env.get("stats").cloned().unwrap_or(Value::Null);
+    if u(&stats, "clone_groups") == 0 {
+        return format!(
+            "## Fallow duplication report\n\nNo code duplication found in {} files.",
+            num(&stats, "total_files"),
+        );
+    }
+    format!(
+        "## Fallow duplication report\n\nFound **{} clone groups** ({} instances) in {} files.\n\n| Metric | Value |\n|--------|-------|\n| Files analyzed | {} |\n| Files with clones | {} |\n| Clone groups | {} |\n| Clone instances | {} |\n| Duplicated lines | {} / {} ({}%) |\n\n<details>\n<summary>View details</summary>\n\n{}\n\n</details>",
+        num(&stats, "clone_groups"),
+        num(&stats, "clone_instances"),
+        num(&stats, "files_with_clones"),
+        num(&stats, "total_files"),
+        num(&stats, "files_with_clones"),
+        num(&stats, "clone_groups"),
+        num(&stats, "clone_instances"),
+        num(&stats, "duplicated_lines"),
+        num(&stats, "total_lines"),
+        pct(f_or_zero(&stats, "duplication_percentage")),
+        duplication_details(env),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Health summary
+// ---------------------------------------------------------------------------
+
+fn metric_delta<'v>(score_env: &'v Value, name: &str) -> Option<&'v Value> {
+    score_env
+        .get("health_trend")
+        .and_then(|trend| trend.get("metrics"))
+        .and_then(Value::as_array)
+        .and_then(|metrics| metrics.iter().find(|metric| s(metric, "name") == name))
+}
+
+/// The health and combined reports show a trend header if `health_score` is present.
+fn health_score_header(score_env: &Value) -> String {
+    let Some(score) = score_env
+        .get("health_score")
+        .filter(|value| !value.is_null())
+    else {
+        return String::new();
+    };
+    let mut header = format!(
+        "> **Health: {} ({})**",
+        s(score, "grade"),
+        pct(f_or_zero(score, "score")),
+    );
+    if let Some(score_delta) = metric_delta(score_env, "score") {
+        let compared = score_env
+            .get("health_trend")
+            .and_then(|trend| trend.get("compared_to"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let _ = write!(
+            header,
+            ", {} points against the previous run ({} {})",
+            signed(f_or_zero(score_delta, "delta")),
+            s(&compared, "grade"),
+            pct(f_or_zero(&compared, "score")),
+        );
+        if let Some(dead_delta) = metric_delta(score_env, "dead_export_pct")
+            && f_or_zero(dead_delta, "delta") != 0.0
+        {
+            let _ = write!(
+                header,
+                ", {} {}% ({}%)",
+                s(dead_delta, "label").to_ascii_lowercase(),
+                pct(f_or_zero(dead_delta, "current")),
+                signed(f_or_zero(dead_delta, "delta")),
+            );
+            if f_or_zero(dead_delta, "delta") > 0.0 {
+                let _ = write!(header, " [suppress?]({SUPPRESSION_DOCS})");
+            }
+        }
+        if let Some(cx_delta) = metric_delta(score_env, "avg_cyclomatic")
+            && f_or_zero(cx_delta, "delta") != 0.0
+        {
+            let _ = write!(
+                header,
+                ", {} {} ({})",
+                s(cx_delta, "label").to_ascii_lowercase(),
+                pct(f_or_zero(cx_delta, "current")),
+                signed(f_or_zero(cx_delta, "delta")),
+            );
+        }
+    } else if let Some(compared) = score_env
+        .get("health_trend")
+        .and_then(|trend| trend.get("compared_to"))
+    {
+        let previous_formula = compared
+            .get("score_formula_version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok());
+        let current_formula = score
+            .get("formula_version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok());
+        let note = compared
+            .get("score")
+            .and_then(Value::as_f64)
+            .and_then(|_| {
+                fallow_output::health_score_comparison_note(previous_formula, current_formula)
+            })
+            .unwrap_or("Score comparison unavailable for this snapshot.");
+        let _ = write!(header, "\n> _{note}_");
+    } else {
+        header.push_str("\n> _Enable `save-snapshot: true` to track score trends over time._");
+    }
+    header.push_str("\n\n");
+    header
+}
+
+/// A metric value, in bold when the finding exceeded the threshold of that
+/// metric.
+fn metric_cell(it: &Value, key: &str, needles: &[&str]) -> String {
+    let value = num(it, key);
+    let exceeded = s(it, "exceeded");
+    if needles.iter().any(|needle| exceeded.contains(needle)) {
+        format!("**{value}**")
+    } else {
+        value
+    }
+}
+
+fn crap_cell(it: &Value) -> String {
+    if it.get("crap").is_none_or(Value::is_null) {
+        return "-".to_owned();
+    }
+    metric_cell(it, "crap", &["crap", "all"])
+}
+
+fn complexity_table_row(it: &Value) -> String {
+    if s(it, "exceeded") == "file_lines" {
+        // A file-length finding has no complexity values of its own.
+        return format!(
+            "| {} | {} | {} | - | - | - | **{}** (threshold: {}) |",
+            path_line_cell(it),
+            code_cell(it, "name"),
+            markdown_table_text(str_or(it, "severity", "moderate")),
+            num(it, "line_count"),
+            num(it, "max_file_lines"),
+        );
+    }
+    format!(
+        "| {} | {} | {} | {} | {} | {} | {} |",
+        path_line_cell(it),
+        code_cell(it, "name"),
+        markdown_table_text(str_or(it, "severity", "moderate")),
+        metric_cell(it, "cyclomatic", &["cyclomatic", "both", "all"]),
+        metric_cell(it, "cognitive", &["cognitive", "both", "all"]),
+        crap_cell(it),
+        num(it, "line_count"),
+    )
+}
+
+const COMPLEXITY_TABLE_HEADER: &str = "| File | Function | Severity | Cyclomatic | Cognitive | CRAP | Lines |\n|:-----|:---------|:---------|:-----------|:----------|:-----|:------|\n";
+
+fn count_word<'a>(rendered_count: &str, singular: &'a str, plural: &'a str) -> &'a str {
+    if rendered_count == "1" {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn health_thresholds_footer(env: &Value) -> String {
+    let summary = env.get("summary").cloned().unwrap_or(Value::Null);
+    let files = num(&summary, "files_analyzed");
+    let functions = num(&summary, "functions_analyzed");
+    let file_lines = summary
+        .get("max_file_lines_threshold")
+        .filter(|value| !value.is_null())
+        .map(|value| format!(", file lines > {}", fmt_num(value)))
+        .unwrap_or_default();
+    format!(
+        "\n\nA bold value exceeds its threshold.\n\n**{files}** {}, **{functions}** {} analyzed (thresholds: cyclomatic > {}, cognitive > {}, CRAP >= {}{file_lines})",
+        count_word(&files, "file", "files"),
+        count_word(&functions, "function", "functions"),
+        num(&summary, "max_cyclomatic_threshold"),
+        num(&summary, "max_cognitive_threshold"),
+        threshold_or(&summary, "max_crap_threshold", "30"),
+    )
+}
+
+fn threshold_or(summary: &Value, key: &str, default: &str) -> String {
+    summary
+        .get(key)
+        .filter(|value| !value.is_null())
+        .map_or_else(|| default.to_owned(), fmt_num)
+}
+
+/// The rows of the complexity table and the note for the rows above `cap`.
+fn complexity_rows(env: &Value, cap: usize) -> String {
+    let rows = fallow_output::json_function_rows(arr(env, "findings"));
+    let mut table = rows
+        .iter()
+        .take(cap)
+        .map(complexity_table_row)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if rows.len() > cap {
+        let _ = write!(
+            table,
+            "\n\n> {} more - run `fallow health` locally for the full list",
+            rows.len() - cap,
+        );
+    }
+    table
+}
+
+fn runtime_finding_row(it: &Value) -> String {
+    let invocations = it
+        .get("invocations")
+        .filter(|value| !value.is_null())
+        .map_or_else(|| "-".to_owned(), fmt_num);
+    format!(
+        "| {} | {} | {} | {invocations} | {} |",
+        path_line_cell(it),
+        code_cell(it, "function"),
+        code_cell(it, "verdict"),
+        markdown_table_text(s(it, "confidence")),
+    )
+}
+
+/// The functions above a threshold after a loaded health baseline, and the
+/// functions that the baseline accepts.
+///
+/// `summary.functions_above_threshold` counts the functions before the
+/// baseline. `baseline_staleness.remaining_findings` counts them after it.
+/// `None` without a baseline, and in an envelope from a fallow version before
+/// `remaining_findings`, so those runs render as before.
+fn baselined_complexity(summary: &Value) -> Option<(u64, u64)> {
+    let remaining = summary
+        .get("baseline_staleness")?
+        .get("remaining_findings")?
+        .as_u64()?;
+    let accepted = u(summary, "functions_above_threshold").saturating_sub(remaining);
+    Some((remaining, accepted))
+}
+
+fn render_health_complexity_only(env: &Value, complex: usize) -> String {
+    let summary = env.get("summary").cloned().unwrap_or(Value::Null);
+    let above = u(&summary, "functions_above_threshold");
+    let listing = complexity_listing(env, &summary, complex, above);
+    if listing.count_unlisted() {
+        return render_health_complexity_not_listed(&summary, above, &listing);
+    }
+    let baselined = baselined_complexity(&summary).filter(|&(_, accepted)| accepted > 0);
+    if complex == 0 {
+        // Only when the baseline accepts every function. A run that lists none
+        // of its remaining functions keeps the old line.
+        let headline = baselined
+            .filter(|&(remaining, _)| remaining == 0)
+            .map_or_else(
+                || "No functions exceed complexity thresholds".to_owned(),
+                |(_, accepted)| {
+                    format!(
+                        "No new functions exceed complexity thresholds ({accepted} in the baseline)"
+                    )
+                },
+            );
+        let functions = num(&summary, "functions_analyzed");
+        return format!(
+            "## Fallow health report\n\n> [!NOTE]\n> **{headline}**\n\n{functions} {} analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {})",
+            count_word(&functions, "function", "functions"),
+            num(&summary, "max_cyclomatic_threshold"),
+            num(&summary, "max_cognitive_threshold"),
+            threshold_or(&summary, "max_crap_threshold", "30"),
+        );
+    }
+    let (shown, new, baseline_note) = baselined
+        .map_or((above, "", String::new()), |(remaining, accepted)| {
+            (remaining, "new ", format!(" ({accepted} in the baseline)"))
+        });
+    format!(
+        "## Fallow health report\n\n> [!WARNING]\n> **{shown} {new}function{} exceed{} thresholds{baseline_note}**\n\n{COMPLEXITY_TABLE_HEADER}{}{}",
+        if shown == 1 { "" } else { "s" },
+        if shown == 1 { "s" } else { "" },
+        complexity_rows(env, 25),
+        health_thresholds_footer(env),
+    )
+}
+
+/// The complexity listing facts of a health envelope. The Markdown section
+/// builds the same facts from the typed report.
+fn complexity_listing(
+    env: &Value,
+    summary: &Value,
+    complex: usize,
+    above: u64,
+) -> fallow_output::ComplexityListing {
+    let staleness = summary
+        .get("baseline_staleness")
+        .filter(|value| !value.is_null());
+    fallow_output::ComplexityListing {
+        listed: complex,
+        above: usize::try_from(above).unwrap_or(usize::MAX),
+        // An envelope from an older fallow has no `sections`.
+        complexity_section: env
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|sections| sections.iter().any(|s| s.as_str() == Some("complexity"))),
+        // Only a score-only run omits `vital_signs`.
+        score_only: env.get("vital_signs").is_none_or(Value::is_null),
+        baselined: staleness.is_some(),
+        remaining: staleness
+            .and_then(|staleness| staleness.get("remaining_findings"))
+            .and_then(Value::as_u64)
+            .map(|remaining| usize::try_from(remaining).unwrap_or(usize::MAX)),
+    }
+}
+
+/// The run counted functions above a threshold but did not list them, for
+/// example a `--score` or a `--hotspots` run. The summary gives the count,
+/// not a clean result.
+fn render_health_complexity_not_listed(
+    summary: &Value,
+    above: u64,
+    listing: &fallow_output::ComplexityListing,
+) -> String {
+    let functions = num(summary, "functions_analyzed");
+    format!(
+        "## Fallow health report\n\n> [!NOTE]\n> **{above} function{} exceed{} thresholds**\n\n{functions} {} analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {}). {}",
+        if above == 1 { "" } else { "s" },
+        if above == 1 { "s" } else { "" },
+        count_word(&functions, "function", "functions"),
+        num(summary, "max_cyclomatic_threshold"),
+        num(summary, "max_cognitive_threshold"),
+        threshold_or(summary, "max_crap_threshold", "30"),
+        listing.not_listed_note(),
+    )
+}
+
+fn prod_phrase(complex: usize, prod: usize) -> String {
+    let complexity = format!(
+        "{complex} complexity finding{}",
+        if complex == 1 { "" } else { "s" }
+    );
+    let runtime = format!(
+        "{prod} runtime coverage finding{}",
+        if prod == 1 { "" } else { "s" }
+    );
+    if complex > 0 && prod > 0 {
+        format!("{complexity} and {runtime}")
+    } else if complex > 0 {
+        complexity
+    } else {
+        runtime
+    }
+}
+
+#[must_use]
+fn render_health_summary(env: &Value) -> String {
+    let complex = arr(env, "findings").count();
+    let mut body = if has_runtime_rows(&env["runtime_coverage"]) {
+        render_health_with_runtime(env, complex)
+    } else {
+        render_health_complexity_only(env, complex)
+    };
+    let comments = health_comment_sections(env);
+    if !comments.is_empty() {
+        let _ = write!(body, "\n{}", comments.trim_end());
+    }
+    if gate_failed_on_unlisted_finding(env) {
+        body.push_str("\n\n> [!WARNING]\n> The `health-findings` gate failed on a finding that this summary does not list. Run `fallow health --complexity` to see complexity findings and invalid threshold override comments, or `fallow health --css` to see styling findings.");
+    }
+    let groups = fallow_output::build_health_groups_markdown(env, "");
+    if groups.is_empty() {
+        format!("{}{body}", health_score_header(env))
+    } else {
+        format!("{}{body}\n\n{groups}", health_score_header(env))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit summary
+// ---------------------------------------------------------------------------
+
+const fn audit_verdict_label(verdict: &str) -> &'static str {
+    match verdict.as_bytes() {
+        b"fail" => "[!CAUTION]\n> **Audit failed**",
+        b"warn" => "[!WARNING]\n> **Audit passed with warnings**",
+        _ => "[!NOTE]\n> **Audit passed**",
+    }
+}
+
+fn introduced_label(item: &Value) -> &'static str {
+    match item.get("introduced").and_then(Value::as_bool) {
+        Some(true) => "new",
+        Some(false) => "inherited",
+        None => "unknown",
+    }
+}
+
+/// Status of a complexity finding: `worsened` if its attribution says so, else the introduced flag.
+fn complexity_status_label(item: &Value) -> &'static str {
+    if item.get("attribution").and_then(Value::as_str) == Some("worsened") {
+        "worsened"
+    } else {
+        introduced_label(item)
+    }
+}
+
+/// Whether the run counts a worsened complexity finding like an introduced
+/// finding (`--worsened error`).
+fn worsened_gates(env: &Value) -> bool {
+    env["attribution"]["worsened"] == "error"
+}
+
+fn audit_rule_severity(item: &Value) -> &'static str {
+    match item
+        .get("effective_severity")
+        .or_else(|| item.get("severity"))
+        .and_then(Value::as_str)
+    {
+        Some("error") => "error",
+        Some("warn") if item["gate_exemption"] == "test-file" => "warn (test file)",
+        Some("warn") => "warn",
+        _ => "unknown",
+    }
+}
+
+fn audit_priority(env: &Value, severity: &str, status: &str) -> (u8, u8) {
+    let severity = match severity {
+        "error" => 0,
+        "warn" => 1,
+        _ => 2,
+    };
+    let status = if env["attribution"]["gate"] == "new-only" {
+        match status {
+            "new" => 0,
+            "worsened" if worsened_gates(env) => 0,
+            "worsened" => 1,
+            "inherited" => 2,
+            _ => 3,
+        }
+    } else {
+        0
+    };
+    (severity, status)
+}
+
+fn sorted_audit_findings<'a>(env: &Value, section: &'a Value, key: &str) -> Vec<&'a Value> {
+    let mut findings: Vec<&Value> = arr(section, key).collect();
+    findings.sort_by(|a, b| {
+        audit_priority(env, audit_rule_severity(a), complexity_status_label(a))
+            .cmp(&audit_priority(
+                env,
+                audit_rule_severity(b),
+                complexity_status_label(b),
+            ))
+            .then_with(|| s(a, "path").cmp(s(b, "path")))
+            .then_with(|| u(a, "line").cmp(&u(b, "line")))
+            .then_with(|| s(a, "name").cmp(s(b, "name")))
+            .then_with(|| s(a, "code").cmp(s(b, "code")))
+            .then_with(|| s(a, "value").cmp(s(b, "value")))
+    });
+    findings
+}
+
+struct AuditRow {
+    kind: &'static str,
+    location: String,
+    item: String,
+    status: &'static str,
+    severity: &'static str,
+}
+
+fn audit_row(kind: &'static str, location: String, item: String, finding: &Value) -> AuditRow {
+    AuditRow {
+        kind,
+        location,
+        item,
+        status: introduced_label(finding),
+        severity: audit_rule_severity(finding),
+    }
+}
+
+type AuditRowSpec = (&'static str, &'static str, fn(&Value) -> String);
+
+/// Exports, types, leaks, dependencies, members,
+/// unresolved imports.
+const AUDIT_EXPORT_DEP_ROWS: &[AuditRowSpec] = &[
+    ("Unused export", "unused_exports", |it| {
+        code_cell(it, "export_name")
+    }),
+    ("Unused type", "unused_types", |it| {
+        code_cell(it, "export_name")
+    }),
+    ("Private type leak", "private_type_leaks", |it| {
+        format!(
+            "{} -> {}",
+            code_cell(it, "export_name"),
+            code_cell(it, "type_name")
+        )
+    }),
+    (
+        "Deprecated export in use",
+        "deprecated_exports_in_use",
+        |it| code_cell(it, "export_name"),
+    ),
+    ("Unused dependency", "unused_dependencies", |it| {
+        code_cell(it, "package_name")
+    }),
+    ("Unused devDependency", "unused_dev_dependencies", |it| {
+        code_cell(it, "package_name")
+    }),
+    (
+        "Unused optionalDependency",
+        "unused_optional_dependencies",
+        |it| code_cell(it, "package_name"),
+    ),
+    ("Unused enum member", "unused_enum_members", member_item),
+    ("Unused class member", "unused_class_members", member_item),
+    (
+        "Unused namespace member",
+        "unused_namespace_members",
+        member_item,
+    ),
+    (
+        "Unused protected class member",
+        "unused_protected_class_members",
+        member_item,
+    ),
+    ("Namespace escape", "namespace_escapes", |it| {
+        code_cell(it, "local_name")
+    }),
+    ("Unused store member", "unused_store_members", member_item),
+    ("Unresolved import", "unresolved_imports", |it| {
+        code_cell(it, "specifier")
+    }),
+];
+
+/// Component-model kinds.
+const AUDIT_COMPONENT_ROWS: &[AuditRowSpec] = &[
+    ("Unrendered component", "unrendered_components", |it| {
+        format!(
+            "{} ({})",
+            code_cell(it, "component_name"),
+            markdown_table_text(s(it, "framework"))
+        )
+    }),
+    ("Unused component prop", "unused_component_props", |it| {
+        component_member_item(it, "prop_name")
+    }),
+    (
+        "Absent optional component prop",
+        "absent_component_props",
+        |it| component_member_item(it, "prop_name"),
+    ),
+    ("Constant parameter", "constant_parameters", |it| {
+        markdown_table_code_span(&format!(
+            "{}({})",
+            s(it, "function_name"),
+            crate::report::github::constant_parameter_label(it)
+        ))
+    }),
+    ("Unused component emit", "unused_component_emits", |it| {
+        format!(
+            "{} emit {}",
+            code_cell(it, "component_name"),
+            code_cell(it, "emit_name")
+        )
+    }),
+    ("Unused component input", "unused_component_inputs", |it| {
+        component_member_item(it, "input_name")
+    }),
+    (
+        "Unused component output",
+        "unused_component_outputs",
+        |it| {
+            format!(
+                "{} output {}",
+                code_cell(it, "component_name"),
+                code_cell(it, "output_name")
+            )
+        },
+    ),
+    ("Unused Svelte event", "unused_svelte_events", |it| {
+        format!(
+            "{} event {}",
+            code_cell(it, "component_name"),
+            code_cell(it, "event_name")
+        )
+    }),
+    ("Duplicate export alias", "duplicate_export_aliases", |it| {
+        format!("binding {}", code_cell(it, "local_name"))
+    }),
+    ("Unused Effect layer", "unused_effect_layers", |it| {
+        format!("layer {}", code_cell(it, "name"))
+    }),
+    ("Unused tagged error", "unused_tagged_errors", |it| {
+        format!("{} tag {}", code_cell(it, "name"), code_cell(it, "tag"))
+    }),
+    ("Unproduced catch tag", "unproduced_catch_tags", |it| {
+        format!("catchTag {}", code_cell(it, "tag"))
+    }),
+    ("Unprovided inject", "unprovided_injects", |it| {
+        format!(
+            "{} ({})",
+            code_cell(it, "key_name"),
+            markdown_table_text(s(it, "framework"))
+        )
+    }),
+    ("Unused load data key", "unused_load_data_keys", |it| {
+        code_cell(it, "key_name")
+    }),
+];
+
+/// Dependency hygiene, suppressions, catalog.
+const AUDIT_HYGIENE_ROWS: &[AuditRowSpec] = &[
+    ("Type-only dependency", "type_only_dependencies", |it| {
+        code_cell(it, "package_name")
+    }),
+    ("Test-only dependency", "test_only_dependencies", |it| {
+        code_cell(it, "package_name")
+    }),
+    (
+        "Dev dependency in production",
+        "dev_dependencies_in_production",
+        |it| code_cell(it, "package_name"),
+    ),
+    ("Stale suppression", "stale_suppressions", |it| {
+        // The description is a literal suppression directive carrying
+        // user-authored comment text, so it renders as a code span.
+        markdown_table_code_span(str_or(it, "description", "suppression"))
+    }),
+    ("Unused catalog entry", "unused_catalog_entries", |it| {
+        format!(
+            "{} ({})",
+            code_cell(it, "entry_name"),
+            code_cell(it, "catalog_name")
+        )
+    }),
+    ("Empty catalog group", "empty_catalog_groups", |it| {
+        code_cell(it, "catalog_name")
+    }),
+    (
+        "Unresolved catalog reference",
+        "unresolved_catalog_references",
+        |it| {
+            format!(
+                "{} -> {}",
+                code_cell(it, "entry_name"),
+                code_cell(it, "catalog_name")
+            )
+        },
+    ),
+    (
+        "Unused dependency override",
+        "unused_dependency_overrides",
+        |it| format!("{} ({})", code_cell(it, "raw_key"), code_cell(it, "source")),
+    ),
+    (
+        "Misconfigured dependency override",
+        "misconfigured_dependency_overrides",
+        |it| format!("{} ({})", code_cell(it, "raw_key"), code_cell(it, "source")),
+    ),
+];
+
+fn audit_rows_from_table(dead_code: &Value, table: &[AuditRowSpec], rows: &mut Vec<AuditRow>) {
+    for (kind, key, item_fn) in table {
+        for finding in arr(dead_code, key) {
+            rows.push(audit_row(
+                kind,
+                path_line(finding),
+                item_fn(finding),
+                finding,
+            ));
+        }
+    }
+}
+
+fn member_item(it: &Value) -> String {
+    markdown_table_code_span(&format!(
+        "{}.{}",
+        s(it, "parent_name"),
+        s(it, "member_name")
+    ))
+}
+
+fn component_member_item(it: &Value, member_key: &str) -> String {
+    markdown_table_code_span(&format!(
+        "{}.{}",
+        s(it, "component_name"),
+        s(it, member_key)
+    ))
+}
+
+fn first_import_site(it: &Value) -> String {
+    arr(it, "imported_from").next().map_or_else(
+        || path_line(it),
+        |site| {
+            markdown_table_code_span(&format!(
+                "{}:{}",
+                display_summary_path(s(site, "path")),
+                num(site, "line"),
+            ))
+        },
+    )
+}
+
+/// Boundary and policy kinds.
+fn audit_rows_boundaries(dead_code: &Value, rows: &mut Vec<AuditRow>) {
+    for it in arr(dead_code, "boundary_violations") {
+        rows.push(audit_row(
+            "Boundary violation",
+            rel_path_line_cell(it, "from_path"),
+            format!(
+                "{} -> {}",
+                markdown_table_code_span(s(it, "from_zone")),
+                markdown_table_code_span(s(it, "to_zone"))
+            ),
+            it,
+        ));
+    }
+    for it in arr(dead_code, "boundary_coverage_violations") {
+        rows.push(audit_row(
+            "Boundary coverage",
+            rel_path_line_cell(it, "path"),
+            "no matching zone".to_owned(),
+            it,
+        ));
+    }
+    for it in arr(dead_code, "boundary_call_violations") {
+        rows.push(audit_row(
+            "Boundary call",
+            rel_path_line_cell(it, "path"),
+            format!(
+                "{} in {}",
+                code_cell(it, "callee"),
+                markdown_table_code_span(s(it, "zone"))
+            ),
+            it,
+        ));
+    }
+    for it in arr(dead_code, "policy_violations") {
+        rows.push(audit_row(
+            "Policy violation",
+            rel_path_line_cell(it, "path"),
+            format!(
+                "{} banned by {}",
+                code_cell(it, "matched"),
+                markdown_table_code_span(&format!("{}/{}", s(it, "pack"), s(it, "rule_id")))
+            ),
+            it,
+        ));
+    }
+}
+
+/// Dead-code rows in the order of the audit summary.
+fn audit_dead_code_rows(dead_code: &Value) -> Vec<AuditRow> {
+    let mut rows: Vec<AuditRow> = Vec::new();
+    for it in arr(dead_code, "unused_files") {
+        rows.push(audit_row(
+            "Unused file",
+            path_cell(it, "path"),
+            "-".to_owned(),
+            it,
+        ));
+    }
+    audit_rows_from_table(dead_code, AUDIT_EXPORT_DEP_ROWS, &mut rows);
+    audit_rows_graph(dead_code, &mut rows);
+    audit_rows_boundaries(dead_code, &mut rows);
+    audit_rows_frameworks(dead_code, &mut rows);
+    audit_rows_from_table(dead_code, AUDIT_COMPONENT_ROWS, &mut rows);
+    audit_rows_from_table(dead_code, AUDIT_HYGIENE_ROWS, &mut rows);
+    component_health::push_audit_component_health_rows(dead_code, &mut rows);
+    rows
+}
+
+/// Point at the coverage root only when the coverage file failed to join.
+///
+/// A low function match rate is ordinary: a coverage file covers the files its
+/// test run touched, so a project whose suite exercises a fraction of its
+/// modules matches a fraction of its functions with nothing wrong. The signal
+/// that a path is misconfigured is files in the coverage file that no analyzed
+/// file matched.
+fn audit_coverage_join_suffix(summary: &Value) -> String {
+    let matched = summary
+        .get("istanbul_files_matched")
+        .and_then(Value::as_u64);
+    let total = summary.get("istanbul_files_total").and_then(Value::as_u64);
+    match (matched, total) {
+        (Some(matched), Some(total)) if total > 0 && matched == 0 => format!(
+            ", from a coverage file describing {total} files that none of the analyzed files matched; check `--coverage-root` is correct for this checkout."
+        ),
+        (Some(matched), Some(total)) if total > 0 && matched < total => format!(
+            ", from {matched} of {total} files in the coverage file; the rest matched no analyzed file."
+        ),
+        _ => ".".to_owned(),
+    }
+}
+
+fn audit_coverage_model_note(complexity: &Value) -> String {
+    let summary = complexity.get("summary").cloned().unwrap_or(Value::Null);
+    let model = summary.get("coverage_model").and_then(Value::as_str);
+    match model {
+        Some("istanbul") => {
+            let matched = summary.get("istanbul_matched").and_then(Value::as_u64);
+            let total = summary.get("istanbul_total").and_then(Value::as_u64);
+            match (matched, total) {
+                (Some(matched), Some(total)) if total > 0 => {
+                    format!(
+                        "\n\n*Coverage model: istanbul. Matched {matched}/{total} functions{}*",
+                        audit_coverage_join_suffix(&summary)
+                    )
+                }
+                _ => "\n\n*Coverage model: istanbul (exact, from `--coverage`).*".to_owned(),
+            }
+        }
+        Some("static_estimated" | "static_binary") => {
+            "\n\n*Coverage model: static (estimated). Pair with `--coverage <coverage-final.json>` for measured coverage instead of estimates.*".to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn audit_duplication_section(env: &Value) -> String {
+    let duplication = env.get("duplication").cloned().unwrap_or(Value::Null);
+    let mut groups: Vec<&Value> = arr(&duplication, "clone_groups").collect();
+    groups.sort_by(|a, b| {
+        audit_priority(env, "unknown", introduced_label(a))
+            .cmp(&audit_priority(env, "unknown", introduced_label(b)))
+            .then_with(|| s(&a["instances"][0], "file").cmp(s(&b["instances"][0], "file")))
+            .then_with(|| {
+                u(&a["instances"][0], "start_line").cmp(&u(&b["instances"][0], "start_line"))
+            })
+            .then_with(|| u(a, "token_count").cmp(&u(b, "token_count")))
+    });
+    if groups.is_empty() {
+        return String::new();
+    }
+    let rows = groups
+        .iter()
+        .take(10)
+        .map(|group| {
+            let instances: Vec<&Value> = arr(group, "instances").collect();
+            let location = clone_row_anchor(&instances).map_or_else(
+                || "-".to_owned(),
+                |anchor| {
+                    let file = s(anchor, "file");
+                    if file.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        let start = anchor
+                            .get("start_line")
+                            .filter(|line| !line.is_null())
+                            .map_or_else(|| "1".to_owned(), fmt_num);
+                        markdown_table_code_span(&format!("{}:{start}", display_summary_path(file)))
+                    }
+                },
+            );
+            let mut files: Vec<String> = instances
+                .iter()
+                .map(|instance| path_cell(instance, "file"))
+                .collect();
+            files.sort();
+            files.dedup();
+            let files = files.into_iter().take(3).collect::<Vec<_>>().join(", ");
+            format!(
+                "| {location} | {files} | {} lines / {} tokens | {} | {} |",
+                num(group, "line_count"),
+                num(group, "token_count"),
+                instances.len(),
+                introduced_label(group),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if groups.len() > 10 {
+        format!(
+            "\n\n> {} more clone groups in the full audit report",
+            groups.len() - 10
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "### Duplication\n\n| Location | Files | Size | Instances | Status |\n|:---------|:------|:-----|----------:|:-------|\n{rows}{tail}\n\n"
+    )
+}
+
+fn audit_styling_section(env: &Value) -> String {
+    let findings = sorted_audit_findings(env, &env["complexity"], "styling_findings");
+    if findings.is_empty() {
+        return String::new();
+    }
+    let rows = findings
+        .iter()
+        .take(15)
+        .map(|finding| {
+            format!(
+                "| {} | {} | {} | {} | {} |",
+                code_cell(finding, "code"),
+                path_line(finding),
+                code_cell(finding, "value"),
+                introduced_label(finding),
+                audit_rule_severity(finding),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if findings.len() > 15 {
+        format!(
+            "\n\n> {} more styling findings in the full audit report",
+            findings.len() - 15,
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "### Styling\n\n| Rule | Location | Value | Status | Rule severity |\n|:-----|:---------|:------|:-------|:--------------|\n{rows}{tail}\n\n"
+    )
+}
+
+/// The diff-risk findings of an audit. Every finding is introduced by the
+/// change and can set the verdict, so the summary lists each one.
+fn audit_diff_risk_section(env: &Value) -> String {
+    let diff_risk = env.get("diff_risk").cloned().unwrap_or(Value::Null);
+    let findings = sorted_audit_findings(env, &diff_risk, "findings");
+    if findings.is_empty() {
+        return String::new();
+    }
+    let rows = findings
+        .iter()
+        .take(15)
+        .map(|finding| {
+            let path = display_summary_path(s(finding, "path"));
+            let line = u(finding, "line");
+            let location = if line > 0 {
+                format!("{path}:{line}")
+            } else {
+                path
+            };
+            format!(
+                "| {} | {} | {} | {} |",
+                markdown_table_code_span(s(finding, "rule")),
+                markdown_table_code_span(&location),
+                markdown_table_code_span(s(finding, "evidence")),
+                str_or(finding, "severity", "warn"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if findings.len() > 15 {
+        format!(
+            "\n\n> {} more diff-risk findings in the full audit report",
+            findings.len() - 15
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "### Diff Risk\n\n| Rule | Location | Evidence | Severity |\n|:-----|:---------|:---------|:---------|\n{rows}{tail}\n\n"
+    )
+}
+
+/// One row of the audit category table. A skipped sub-analysis prints
+/// `skipped`, because its 0 counts do not mean a clean result.
+fn audit_category_row(
+    label: &str,
+    summary: &Value,
+    skipped_key: &str,
+    findings: &str,
+    attribution: &Value,
+    attribution_prefix: &str,
+) -> String {
+    if summary
+        .get(skipped_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return format!("| {label} | skipped | - | - |");
+    }
+    let count = |suffix: &str| {
+        attribution
+            .get(format!("{attribution_prefix}_{suffix}"))
+            .and_then(Value::as_u64)
+            .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+    };
+    format!(
+        "| {label} | {findings} | {} | {} |",
+        count("introduced"),
+        count("inherited"),
+    )
+}
+
+/// A note under the category table when inherited complexity findings got
+/// worse. The Introduced column does not count them, so the note says how
+/// they take part in the verdict.
+fn audit_worsened_note(env: &Value, attribution: &Value) -> String {
+    let count = attribution
+        .get("complexity_worsened")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if count == 0 {
+        return String::new();
+    }
+    let effect = if worsened_gates(env) {
+        "`--worsened error` counts them like introduced findings"
+    } else {
+        "they make the verdict at least warn and do not fail it"
+    };
+    let reason = if env["complexity"]["findings"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["anchor_source"] == "baseline"))
+    {
+        "exceeded the audit budget"
+    } else {
+        "got worse than the base"
+    };
+    format!(
+        "> {} {reason} (status `worsened`): {effect}.\n\n",
+        plural_n(
+            usize::try_from(count).unwrap_or(usize::MAX),
+            "inherited complexity finding"
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Security summary
+// ---------------------------------------------------------------------------
+
+#[must_use]
+fn render_security_summary(env: &Value) -> String {
+    let findings: Vec<&Value> = arr(env, "security_findings").collect();
+    let gate = env.get("gate").filter(|gate| !gate.is_null());
+    let count = gate.map_or_else(
+        || {
+            env.get("summary")
+                .and_then(|summary| summary.get("security_findings"))
+                .and_then(Value::as_u64)
+                .unwrap_or(findings.len() as u64) as usize
+        },
+        |gate| u(gate, "new_count") as usize,
+    );
+    let mut out = String::from("## Fallow security report\n\n");
+    if count == 0 {
+        out.push_str("> [!NOTE]\n> **No security candidates matched**");
+    } else {
+        let _ = write!(
+            out,
+            "> [!WARNING]\n> **{} matched**",
+            plural_n(count, "security candidate"),
+        );
+    }
+    if let Some(gate) = gate {
+        let _ = write!(
+            out,
+            "\n\nSecurity gate: `{}`, verdict: `{}`, matching candidates: **{}**.",
+            s(gate, "mode"),
+            s(gate, "verdict"),
+            num(gate, "new_count"),
+        );
+    }
+    if !findings.is_empty() {
+        let rows = findings
+            .iter()
+            .take(15)
+            .map(|finding| {
+                format!(
+                    "| {} | {} | {} | {} |",
+                    path_line(finding),
+                    markdown_table_text(s(finding, "kind")),
+                    markdown_table_text(str_or(finding, "severity", "unknown")),
+                    markdown_table_code_span(
+                        finding
+                            .get("candidate")
+                            .and_then(|candidate| candidate.get("sink"))
+                            .and_then(|sink| sink.get("callee"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                    ),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = write!(
+            out,
+            "\n\n| Location | Kind | Severity | Sink |\n|:---------|:-----|:---------|:-----|\n{rows}"
+        );
+        if findings.len() > 15 {
+            let _ = write!(
+                out,
+                "\n\n> {} more candidates in the full report",
+                findings.len() - 15,
+            );
+        }
+    }
+    out.push_str("\n\nTreat these as candidates for verification, not confirmed vulnerabilities.");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fix summary
+// ---------------------------------------------------------------------------
+
+/// The entries of one fix type that actually landed (or, in a dry run, would).
+/// A withheld entry keeps its `type` so a caller can see which finding was
+/// declined, so the skipped flag is what separates the two; listing a withheld
+/// removal under "Dependencies removed" would report a write that never
+/// happened.
+fn fix_entries<'v>(env: &'v Value, entry_type: &str) -> Vec<&'v Value> {
+    arr(env, "fixes")
+        .filter(|fix| s(fix, "type") == entry_type && !b(fix, "skipped"))
+        .collect()
+}
+
+fn fix_detail_block(label: &str, entries: &[&Value], row: impl Fn(&Value) -> String) -> String {
+    let rows = entries
+        .iter()
+        .take(25)
+        .map(|entry| row(entry))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if entries.len() > 25 {
+        format!("\n- *... and {} more*", entries.len() - 25)
+    } else {
+        String::new()
+    };
+    format!("**{label} ({})**\n{rows}{tail}", entries.len())
+}
+
+// ---------------------------------------------------------------------------
+// Combined summary
+// ---------------------------------------------------------------------------
+
+fn exceeded_priority(it: &Value) -> u8 {
+    match s(it, "exceeded") {
+        "all" => 5,
+        "cyclomatic_crap" | "cognitive_crap" => 4,
+        "crap" => 3,
+        "both" => 2,
+        "cyclomatic" | "cognitive" => 1,
+        _ => 0,
+    }
+}
+
+fn severity_priority(it: &Value) -> u8 {
+    match s(it, "severity") {
+        "critical" => 3,
+        "high" => 2,
+        "moderate" => 1,
+        _ => 0,
+    }
+}
+
+#[path = "github_summary_audit_rows.rs"]
+mod github_summary_audit_rows;
+use github_summary_audit_rows::{
+    audit_complexity_section, audit_rows_frameworks, audit_rows_graph, clone_row_anchor,
+};
+
+#[cfg(test)]
+#[path = "github_summary_tests.rs"]
+mod tests;

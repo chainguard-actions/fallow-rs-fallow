@@ -1,0 +1,211 @@
+//! The limits of a Code Mode snippet run and the error envelope of a run
+//! that fails.
+
+use std::path::Path;
+
+use fallow_output::wire::REPORT_PROTOCOL_VERSION;
+use serde_json::json;
+
+use crate::params::CodeExecuteParams;
+
+use super::code_mode_rust::{is_rust_root, rust_root_envelope};
+use super::{
+    CodeModeCall, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_CODE_BYTES, MAX_ERROR_BYTES,
+    MAX_HOST_CALLS, MAX_OUTPUT_BYTES, MAX_RECORDED_CALLS, MAX_REJECTED_HOST_CALLS, MAX_TIMEOUT_MS,
+    clamp_utf8,
+};
+
+/// The `kind` of the response.
+const KIND: &str = "code-execute";
+
+/// The version of the response fields. A breaking change increments it.
+const SCHEMA_VERSION: u32 = 1;
+
+/// The limits of one snippet run, from its params.
+pub(super) struct SnippetLimits {
+    pub(super) timeout_ms: u64,
+    pub(super) max_output_bytes: usize,
+    /// The `limits` block of the response envelope.
+    pub(super) envelope: serde_json::Value,
+    /// The byte cap of the `error` string of the response envelope.
+    pub(super) error_bytes: usize,
+}
+
+impl SnippetLimits {
+    pub(super) fn new(params: &CodeExecuteParams) -> Self {
+        let timeout_ms = params
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(MAX_TIMEOUT_MS);
+        let max_output_bytes = params
+            .max_output_bytes
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
+            .min(MAX_OUTPUT_BYTES);
+        Self {
+            timeout_ms,
+            max_output_bytes,
+            envelope: code_mode_limits(timeout_ms, max_output_bytes),
+            error_bytes: max_output_bytes.max(MAX_ERROR_BYTES),
+        }
+    }
+
+    /// An error envelope with no host calls.
+    pub(super) fn error(&self, error: &str) -> String {
+        error_envelope(error, &[], 0, &self.envelope, self.error_bytes)
+    }
+}
+
+/// Refuse a snippet that must not start: an empty or oversized snippet, or a
+/// snippet on a Rust root.
+pub(super) fn refuse_before_run(
+    params: &CodeExecuteParams,
+    limits: &SnippetLimits,
+    cwd: &Path,
+) -> Result<(), String> {
+    if params.code.trim().is_empty() {
+        return Err(limits.error("code mode snippet must not be empty"));
+    }
+    if params.code.len() > MAX_CODE_BYTES {
+        return Err(limits.error(&format!(
+            "code mode snippet exceeded {MAX_CODE_BYTES} bytes"
+        )));
+    }
+    if is_rust_root(params.root.as_deref(), cwd) {
+        return Err(rust_root_envelope(&limits.envelope, limits.error_bytes));
+    }
+    Ok(())
+}
+
+/// Render the dropped-entry count only when the trace actually overflowed, so
+/// an ordinary response keeps the shape its consumers already parse.
+pub(super) fn omitted_field(calls_omitted: usize) -> Option<usize> {
+    (calls_omitted > 0).then_some(calls_omitted)
+}
+
+/// Add the header fields that each Fallow report has to `fields`.
+pub(super) fn response_envelope(mut fields: serde_json::Value) -> serde_json::Value {
+    fields["kind"] = json!(KIND);
+    fields["protocol_version"] = json!(REPORT_PROTOCOL_VERSION);
+    fields["schema_version"] = json!(SCHEMA_VERSION);
+    fields
+}
+
+/// Check the header fields of a response.
+#[cfg(test)]
+pub(super) fn assert_header(response: &serde_json::Value) {
+    assert_eq!(response["kind"], "code-execute");
+    assert_eq!(response["protocol_version"], 1);
+    assert_eq!(response["schema_version"], 1);
+}
+
+/// Build a failed code-mode response, clamping `error` so a thrown message
+/// cannot push megabytes into the calling agent's context the way an oversized
+/// result would. The `truncated` and `error_bytes` fields appear only when the
+/// clamp actually fired, so an ordinary failure keeps its existing shape.
+pub(super) fn error_envelope(
+    error: &str,
+    calls: &[CodeModeCall],
+    calls_omitted: usize,
+    limits: &serde_json::Value,
+    max_error_bytes: usize,
+) -> String {
+    let mut envelope = response_envelope(json!({
+        "ok": false,
+        "error": clamp_utf8(error, max_error_bytes),
+        "calls": calls,
+        "calls_omitted": omitted_field(calls_omitted),
+        "limits": limits
+    }));
+    if error.len() > max_error_bytes
+        && let Some(fields) = envelope.as_object_mut()
+    {
+        fields.insert("truncated".to_string(), json!(true));
+        fields.insert("error_bytes".to_string(), json!(error.len()));
+    }
+    envelope.to_string()
+}
+
+/// Build the `limits` JSON block echoed on every code-mode response.
+fn code_mode_limits(timeout_ms: u64, max_output_bytes: usize) -> serde_json::Value {
+    json!({
+        "timeout_ms": timeout_ms,
+        "max_output_bytes": max_output_bytes,
+        "max_host_calls": MAX_HOST_CALLS,
+        "max_rejected_host_calls": MAX_REJECTED_HOST_CALLS,
+        "max_recorded_calls": MAX_RECORDED_CALLS
+    })
+}
+
+/// Whether a failed host call was refused before any analysis ran. Such a
+/// call spends no time and produces no output, so a snippet that mistypes a
+/// tool name or passes malformed params keeps its full analysis budget.
+pub(super) fn rejected_before_dispatch(error_kind: &str) -> bool {
+    matches!(error_kind, "unsupported_tool" | "invalid_params")
+}
+
+pub(super) fn classify_host_error(message: &str) -> &'static str {
+    if message.contains("does not expose fix tools")
+        || message.contains("unsupported code mode fallow tool")
+        || message.contains("was removed in v4.")
+        || message.contains("standalone MCP similar_code")
+        || message.contains("mutation testing is not exposed through Code Mode")
+        || message.contains("Code Mode has no Rust route")
+        || message.contains(crate::scope::DISABLED_BY_CONFIGURATION)
+    {
+        return "unsupported_tool";
+    }
+    if message.contains("timed out") {
+        return "timeout";
+    }
+    if message.contains("host output exceeded") || message.contains("output byte counter") {
+        return "output_limit";
+    }
+    if message.contains("invalid params JSON")
+        || message.contains("params must be an object")
+        || message.contains("invalid tool params")
+    {
+        return "invalid_params";
+    }
+    if serde_json::from_str::<serde_json::Value>(message).is_ok_and(|error| {
+        error.get("error").and_then(serde_json::Value::as_bool) == Some(true)
+            && error.get("code").is_some_and(serde_json::Value::is_string)
+    }) {
+        return "programmatic";
+    }
+    "subprocess"
+}
+
+/// Parameters that make a host call write a baseline, regression baseline or
+/// snapshot file, and whether an empty string still writes one. An empty
+/// baseline path passes no flag to the CLI. An empty snapshot path writes a
+/// snapshot at the default location.
+const FILE_WRITE_PARAMS: [(&str, bool); 3] = [
+    ("save_baseline", false),
+    ("save_regression_baseline", false),
+    ("save_snapshot", true),
+];
+
+/// Refuse a host call that asks for a file write.
+///
+/// `code_execute` declares a read-only hint, so a host can run it with no
+/// approval prompt. A call inside it must therefore not write a file. The
+/// standalone tools declare the write, and the error names the tool to call.
+pub(super) fn reject_file_write_params(
+    tool: super::code_mode_tools::CodeModeTool,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    let Some((param, _)) = FILE_WRITE_PARAMS.iter().find(|(param, empty_writes)| {
+        params.get(*param).is_some_and(|value| match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(path) => *empty_writes || !path.is_empty(),
+            _ => true,
+        })
+    }) else {
+        return Ok(());
+    };
+    Err(format!(
+        "invalid tool params: code mode does not write files, and `{param}` writes one. \
+         Call the standalone MCP {name} tool to write it.",
+        name = tool.name()
+    ))
+}

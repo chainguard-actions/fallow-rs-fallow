@@ -1,0 +1,485 @@
+import { describe, expect, it } from "vitest";
+import {
+  AUDIT_CANDIDATE_HEADER,
+  auditScopeSummary,
+  auditVerdictPresentation,
+  buildAuditArgs,
+  buildAuditSummaryLines,
+  gatingCount,
+  parseAuditOutput,
+} from "../src/audit-utils.js";
+import type { AuditOutput } from "../src/types.js";
+
+const baseAuditArgsOptions = {
+  production: false,
+  changedSince: "",
+  workspace: "",
+  configPath: "",
+  gate: "new-only" as const,
+  allowRemoteExtends: false,
+};
+
+describe("buildAuditArgs remote extends", () => {
+  it("includes --allow-remote-extends when the setting is on", () => {
+    expect(buildAuditArgs(baseAuditArgsOptions)).not.toContain("--allow-remote-extends");
+    const args = buildAuditArgs({ ...baseAuditArgsOptions, allowRemoteExtends: true });
+    expect(args).toContain("--allow-remote-extends");
+  });
+
+});
+
+/**
+ * Trimmed from a real `fallow audit --format json` pass envelope (no changed
+ * files, default gate). Volatile fields (version, elapsed_ms, head_sha) are
+ * dropped; nothing under test reads them.
+ */
+const passAudit: AuditOutput = {
+  schema_version: 1,
+  protocol_version: 1,
+  exit_code: 0,
+  type_aware: { enabled: false, version: null },
+  version: "2.88.3",
+  command: "audit",
+  verdict: "pass",
+  changed_files_count: 0,
+  base_ref: "main",
+  elapsed_ms: 56,
+  summary: {
+    by_rule: {},
+    total_findings: 0,
+    dead_code_findings: 0,
+    dead_code_has_errors: false,
+    complexity_findings: 0,
+    max_cyclomatic: null,
+    duplication_clone_groups: 0,
+    invalid_suppression_marker_findings: 0,
+    invalid_threshold_override_findings: 0,
+  },
+  attribution: {
+    gate: "new-only",
+    dead_code_introduced: 0,
+    dead_code_inherited: 0,
+    complexity_introduced: 0,
+    complexity_inherited: 0,
+    duplication_introduced: 0,
+    duplication_inherited: 0,
+    invalid_suppression_marker_introduced: 0,
+    invalid_suppression_marker_inherited: 0,
+    invalid_threshold_override_introduced: 0,
+    invalid_threshold_override_inherited: 0,
+    styling_introduced: 0,
+    styling_inherited: 0,
+    duplication_demoted: 0,
+    diff_risk_introduced: 0,
+  },
+};
+
+/**
+ * Trimmed from a real `fallow audit --format json --gate all` fail envelope
+ * (one changed file with a dead-code finding, exit code 1).
+ */
+const failAudit: AuditOutput = {
+  schema_version: 1,
+  protocol_version: 1,
+  exit_code: 1,
+  type_aware: { enabled: false, version: null },
+  version: "2.88.3",
+  command: "audit",
+  verdict: "fail",
+  changed_files_count: 1,
+  base_ref: "main",
+  elapsed_ms: 94,
+  summary: {
+    by_rule: {},
+    total_findings: 1,
+    dead_code_findings: 1,
+    dead_code_has_errors: true,
+    complexity_findings: 0,
+    max_cyclomatic: null,
+    duplication_clone_groups: 0,
+    invalid_suppression_marker_findings: 0,
+    invalid_threshold_override_findings: 0,
+  },
+  attribution: {
+    gate: "all",
+    dead_code_introduced: 0,
+    dead_code_inherited: 0,
+    complexity_introduced: 0,
+    complexity_inherited: 0,
+    duplication_introduced: 0,
+    duplication_inherited: 0,
+    invalid_suppression_marker_introduced: 0,
+    invalid_suppression_marker_inherited: 0,
+    invalid_threshold_override_introduced: 0,
+    invalid_threshold_override_inherited: 0,
+    styling_introduced: 0,
+    styling_inherited: 0,
+    duplication_demoted: 0,
+    diff_risk_introduced: 0,
+  },
+};
+
+const stylingHealth = (
+  effectiveSeverity: "warn" | "error",
+  introduced?: boolean,
+): NonNullable<AuditOutput["health"]> => ({
+  schema_version: 1,
+  summary: {
+    by_rule: { "css-selector-complexity": 1 },
+    total_findings: 1,
+    files_analyzed: 1,
+    functions_analyzed: 0,
+    functions_above_threshold: 0,
+    max_cyclomatic_threshold: 20,
+    max_cognitive_threshold: 15,
+    max_crap_threshold: 30,
+    max_unit_size_threshold: 60,
+    severity_critical_count: 0,
+    severity_high_count: 0,
+    severity_moderate_count: 0,
+  },
+  findings: [
+    {
+      rule: "css-selector-complexity",
+      severity: effectiveSeverity,
+      finding_id: "css-selector-complexity:1",
+      location: { path: "src/styles.css", line: 1 },
+      actions: [],
+      details: {
+        code: "css-selector-complexity",
+        sub_kind: "high-specificity",
+        path: "src/styles.css",
+        line: 1,
+        value: "#app .card .title",
+        effective_severity: effectiveSeverity,
+        introduced,
+      },
+    },
+  ],
+});
+
+describe("buildAuditArgs", () => {
+  it("emits audit as the first positional with the json/quiet flags by default", () => {
+    expect(buildAuditArgs(baseAuditArgsOptions)).toEqual(["audit", "--format", "json", "--quiet"]);
+  });
+
+  it("appends --gate all when the gate is all", () => {
+    const args = buildAuditArgs({ ...baseAuditArgsOptions, gate: "all" });
+    expect(args).toEqual(["audit", "--format", "json", "--quiet", "--gate", "all"]);
+  });
+
+  it.each(["warn", "error", "off"] as const)("appends --worsened %s when set", (worsened) => {
+    const args = buildAuditArgs({ ...baseAuditArgsOptions, worsened });
+    expect(args).toEqual(["audit", "--format", "json", "--quiet", "--worsened", worsened]);
+  });
+
+
+
+  it("forwards changedSince, workspace, production, and configPath with correct flag spelling", () => {
+    const args = buildAuditArgs({
+      production: true,
+      changedSince: "main",
+      workspace: "pkg-a",
+      configPath: "/abs/.fallowrc.json",
+      gate: "all",
+      allowRemoteExtends: false,
+    });
+    expect(args).toEqual([
+      "audit",
+      "--format",
+      "json",
+      "--quiet",
+      "--changed-since",
+      "main",
+      "--workspace",
+      "pkg-a",
+      "--config",
+      "/abs/.fallowrc.json",
+      "--production",
+      "--gate",
+      "all",
+    ]);
+  });
+
+  it("forwards type-aware flags together", () => {
+    const result = buildAuditArgs({
+      ...baseAuditArgsOptions,
+      typeAware: {
+        enabled: true,
+        projects: ["tsconfig.json"],
+        require: "complete",
+      },
+    });
+
+    expect(result).toEqual(expect.arrayContaining(["--type-aware","--type-aware-project","tsconfig.json","--type-aware-require","complete"]));
+  });
+});
+
+describe("auditVerdictPresentation", () => {
+  it("maps pass to a pass icon with no background tint", () => {
+    expect(auditVerdictPresentation("pass")).toEqual({
+      icon: "$(pass)",
+      label: "pass",
+      background: null,
+    });
+  });
+
+  it("maps warn to a warning icon and warning background", () => {
+    expect(auditVerdictPresentation("warn")).toEqual({
+      icon: "$(warning)",
+      label: "warn",
+      background: "statusBarItem.warningBackground",
+    });
+  });
+
+  it("maps fail to an error icon and error background", () => {
+    expect(auditVerdictPresentation("fail")).toEqual({
+      icon: "$(error)",
+      label: "fail",
+      background: "statusBarItem.errorBackground",
+    });
+  });
+});
+
+describe("gatingCount", () => {
+  it("sums the non-styling introduced attribution fields under the new-only gate", () => {
+    const audit: AuditOutput = {
+      ...passAudit,
+      attribution: {
+        gate: "new-only",
+        dead_code_introduced: 2,
+        dead_code_inherited: 9,
+        complexity_introduced: 1,
+        complexity_inherited: 4,
+        duplication_introduced: 3,
+        duplication_inherited: 7,
+        invalid_suppression_marker_introduced: 1,
+        invalid_suppression_marker_inherited: 3,
+        invalid_threshold_override_introduced: 2,
+        invalid_threshold_override_inherited: 4,
+        styling_introduced: 2,
+        styling_inherited: 5,
+        duplication_demoted: 0,
+        diff_risk_introduced: 0,
+      },
+    };
+    expect(gatingCount(audit)).toBe(9);
+    expect(auditSummary(audit)).toContain("1 invalid suppression marker");
+    expect(auditSummary(audit)).toContain("2 invalid threshold overrides");
+  });
+
+  it("sums the summary totals under the all gate", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      summary: {
+        by_rule: {},
+        total_findings: 10,
+        dead_code_findings: 4,
+        dead_code_has_errors: true,
+        complexity_findings: 2,
+        max_cyclomatic: 30,
+        duplication_clone_groups: 1,
+        invalid_suppression_marker_findings: 2,
+        invalid_threshold_override_findings: 1,
+      },
+    };
+    expect(gatingCount(audit)).toBe(10);
+  });
+
+  it("does not gate an introduced warn-severity styling finding", () => {
+    const audit: AuditOutput = {
+      ...passAudit,
+      verdict: "warn",
+      health: stylingHealth("warn", true),
+      attribution: {
+        ...passAudit.attribution,
+        styling_introduced: 1,
+      },
+    };
+    expect(gatingCount(audit)).toBe(0);
+  });
+
+  it("gates an introduced error-severity styling finding under new-only", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      health: stylingHealth("error", true),
+      attribution: {
+        ...passAudit.attribution,
+        styling_introduced: 1,
+      },
+    };
+    expect(gatingCount(audit)).toBe(1);
+  });
+
+  it("gates an error-severity styling finding under all", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      summary: {
+        ...failAudit.summary,
+        dead_code_findings: 0,
+        dead_code_has_errors: false,
+      },
+      health: stylingHealth("error"),
+    };
+    expect(gatingCount(audit)).toBe(1);
+  });
+});
+
+describe("gatingCount with diff risk", () => {
+  it("counts diff-risk findings under the new-only gate", () => {
+    const audit: AuditOutput = {
+      ...passAudit,
+      verdict: "warn",
+      attribution: { ...passAudit.attribution, diff_risk_introduced: 2 },
+    };
+    expect(gatingCount(audit)).toBe(2);
+  });
+
+  it("counts diff-risk findings under the all gate", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      summary: { ...failAudit.summary, dead_code_findings: 0, dead_code_has_errors: false },
+      attribution: { ...failAudit.attribution, diff_risk_introduced: 1 },
+    };
+    expect(gatingCount(audit)).toBe(1);
+  });
+
+  it("counts zero when an older binary does not emit the field", () => {
+    const { diff_risk_introduced: _omitted, ...attribution } = passAudit.attribution;
+    const audit = { ...passAudit, attribution } as unknown as AuditOutput;
+    expect(gatingCount(audit)).toBe(0);
+  });
+});
+
+describe("auditScopeSummary", () => {
+  it("pluralizes multiple changed files and includes the base ref", () => {
+    expect(auditScopeSummary({ ...failAudit, changed_files_count: 3, base_ref: "develop" })).toBe(
+      "3 changed files vs develop",
+    );
+  });
+
+  it("abbreviates a merge-base SHA and appends its provenance", () => {
+    expect(
+      auditScopeSummary({
+        ...failAudit,
+        changed_files_count: 1,
+        base_ref: "611d151e8250146426ff3178e94207f8a8d3cc7b",
+        base_description: "merge-base with origin/main",
+      }),
+    ).toBe("1 changed file vs 611d151e8250 (merge-base with origin/main)");
+  });
+
+  it("leaves a non-SHA base ref untouched when provenance is present", () => {
+    expect(
+      auditScopeSummary({
+        ...failAudit,
+        changed_files_count: 2,
+        base_ref: "origin/main",
+        base_description: "FALLOW_AUDIT_BASE=origin/main",
+      }),
+    ).toBe("2 changed files vs origin/main (FALLOW_AUDIT_BASE=origin/main)");
+  });
+});
+
+const auditSummary = (audit: AuditOutput): string => buildAuditSummaryLines(audit).join("\n\n");
+
+describe("buildAuditSummaryLines", () => {
+  it("includes the scope line with changed file count and base ref", () => {
+    const md = auditSummary(failAudit);
+    expect(md).toContain("1 changed file vs main");
+  });
+
+  it("lists only non-zero gating categories", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      summary: {
+        by_rule: {},
+        total_findings: 3,
+        dead_code_findings: 3,
+        dead_code_has_errors: true,
+        complexity_findings: 0,
+        max_cyclomatic: null,
+        duplication_clone_groups: 0,
+        invalid_suppression_marker_findings: 0,
+        invalid_threshold_override_findings: 0,
+      },
+    };
+    const md = auditSummary(audit);
+    expect(md).toContain("3 dead-code candidates");
+    expect(md).not.toContain("complexity candidates");
+    expect(md).not.toContain("duplication candidates");
+    expect(md).not.toContain("styling candidates");
+  });
+
+  it("lists a styling-only gating category", () => {
+    const audit: AuditOutput = {
+      ...failAudit,
+      summary: {
+        ...failAudit.summary,
+        dead_code_findings: 0,
+        dead_code_has_errors: false,
+      },
+      health: stylingHealth("error"),
+    };
+    const md = auditSummary(audit);
+    expect(md).toContain("1 styling candidate");
+  });
+
+  it("lists a diff-risk-only gating category", () => {
+    const audit: AuditOutput = {
+      ...passAudit,
+      verdict: "warn",
+      attribution: { ...passAudit.attribution, diff_risk_introduced: 2 },
+    };
+    const md = auditSummary(audit);
+    expect(md).toContain("2 diff-risk findings");
+  });
+
+  it("states the verdict with the gating count", () => {
+    expect(buildAuditSummaryLines(failAudit)[0]).toMatch(/^\$\(error\) Audit: fail \(\d+ gating candidates?\)$/);
+    expect(buildAuditSummaryLines(passAudit)[0]).toBe("$(pass) Audit: pass");
+  });
+
+  it("includes the candidate framing (never defect/vulnerability wording)", () => {
+    const md = auditSummary(failAudit);
+    expect(md).toContain(AUDIT_CANDIDATE_HEADER);
+    const lower = md.toLowerCase();
+    expect(lower).not.toContain("vulnerability");
+    expect(lower).not.toContain("vulnerabilities");
+    expect(lower).not.toContain("defect");
+  });
+
+  it("escapes markdown metacharacters in the base ref", () => {
+    const audit: AuditOutput = { ...passAudit, base_ref: "feature/x_(y)" };
+    const md = auditSummary(audit);
+    expect(md).toContain("feature/x\\_\\(y\\)");
+  });
+
+  it("shows a no-candidates line when nothing is gating", () => {
+    const md = auditSummary(passAudit);
+    expect(md).toContain("No gating candidates");
+  });
+});
+
+describe("parseAuditOutput", () => {
+  it("parses a valid audit envelope into an object", () => {
+    const parsed = parseAuditOutput(JSON.stringify(passAudit));
+    expect(parsed).not.toBeNull();
+    expect(parsed?.verdict).toBe("pass");
+  });
+
+  it("returns null for empty or whitespace stdout", () => {
+    expect(parseAuditOutput("")).toBeNull();
+    expect(parseAuditOutput("   \n  ")).toBeNull();
+  });
+
+  it("returns null for a non-audit command or missing verdict", () => {
+    expect(parseAuditOutput(JSON.stringify({ command: "check", verdict: "pass" }))).toBeNull();
+    expect(parseAuditOutput(JSON.stringify({ command: "audit" }))).toBeNull();
+  });
+
+  it("returns null on malformed JSON", () => {
+    expect(parseAuditOutput("{not json")).toBeNull();
+  });
+
+});

@@ -1,0 +1,1991 @@
+//! Vue/Svelte Single File Component (SFC) script and style extraction.
+//!
+//! Extracts `<script>` block content from `.vue` and `.svelte` files with the
+//! linear block scan of `sfc_blocks`,
+//! handling `lang`, `src` metadata, and `generic` attributes, and filtering
+//! HTML comments. Vue external script references are emitted as graph edges;
+//! Svelte markup-level script `src` references are treated as runtime HTML.
+//! Also extracts `<style>` block sources (`@import` / `@use` / `@forward` /
+//! `@plugin` and `<style src="...">`) so referenced CSS / SCSS files become
+//! reachable from the component, preventing false `unused-files` reports on
+//! co-located styles.
+
+use crate::sfc_props::PropFlags;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use oxc_allocator::Allocator;
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::asset_url::normalize_asset_url;
+use crate::css_imports::StyleSyntax;
+use crate::parse::compute_import_binding_usage;
+use crate::sfc_blocks::{script_blocks, style_blocks};
+use crate::sfc_template::{SfcKind, collect_template_usage_with_bound_targets};
+use crate::source_map::ExtractionResult;
+use crate::visitor::ModuleInfoExtractor;
+use crate::{ImportInfo, ImportedName, ModuleInfo};
+use fallow_types::discover::FileId;
+use fallow_types::extract::{
+    FunctionComplexity, ImportLoadKind, ImportLoadKindOverrideFact, SemanticFact, StyleImport,
+    byte_offset_to_line_col, compute_line_offsets,
+};
+use oxc_span::Span;
+
+/// Regex to extract the `lang` attribute value from a script tag.
+static LANG_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"lang\s*=\s*["'](\w+)["']"#));
+
+/// Regex to extract the `src` attribute value from a script tag.
+/// Requires whitespace (or start of string) before `src` to avoid matching `data-src` etc.
+static SRC_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"(?:^|\s)src\s*=\s*["']([^"']+)["']"#));
+
+/// Regex to detect Vue's bare `setup` attribute.
+static SETUP_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?:^|\s)setup(?:\s|$)"));
+
+/// Regex to detect Svelte's `context="module"` attribute (Svelte 4).
+static CONTEXT_MODULE_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"context\s*=\s*["']module["']"#));
+
+/// Regex to detect Svelte 5's bare `module` script attribute (`<script module>`,
+/// `<script module lang="ts">`). Anchored like [`SETUP_ATTR_RE`] so `module` must
+/// be a standalone attribute, not a substring of another attr name (e.g.
+/// `data-module`) or value.
+static SVELTE_MODULE_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?:^|\s)module(?:\s|$|=)"));
+
+/// Regex to extract Vue's `generic="..."` attribute value (script-setup
+/// generics). Matches the contents between the quotes and stops at the
+/// closing quote, mirroring `LANG_ATTR_RE`.
+static VUE_GENERIC_ATTR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(r#"(?:^|\s)generic\s*=\s*"([^"]*)"|(?:^|\s)generic\s*=\s*'([^']*)'"#)
+});
+
+/// Regex to extract Svelte's `generics="..."` attribute value (Svelte 4
+/// generic script attribute, repurposed by some Svelte 5 code).
+static SVELTE_GENERICS_ATTR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(r#"(?:^|\s)generics\s*=\s*"([^"]*)"|(?:^|\s)generics\s*=\s*'([^']*)'"#)
+});
+
+/// Regex to match HTML comments for filtering script blocks inside comments.
+static HTML_COMMENT_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?s)<!--.*?-->"));
+
+/// Regex to detect a whole-object prop/attr spread in a Vue template:
+/// `v-bind="$attrs"`, `v-bind="$props"`, or `v-bind="props"` (with single or
+/// double quotes). A bound prop may be consumed indirectly, so the
+/// `unused-component-prop` detector abstains on the whole file when this matches.
+static PROPS_ATTRS_SPREAD_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"v-bind\s*=\s*["'](?:\$attrs|\$props|props)["']"#));
+
+/// Static asset references in SFC markup: `<img src="./logo.png">`,
+/// `<source src="...">`, `<video poster="...">`, etc.
+///
+/// Scoped to genuine asset elements (`img` / `source` / `video` / `audio` /
+/// `track` / `embed`) so a custom component's `src` PROP (`<MyImage src="./x">`)
+/// is never misread as an asset edge. ONLY plain relative literals (`./` or
+/// `../`) are captured: dynamic bindings (`:src`, `v-bind:src`, `bind:src`,
+/// `src={...}`, `data-src`), alias-prefixed (`@/`), root-relative (`/foo`),
+/// remote, interpolated (`{{ }}` / `{ }`), and query/hash-suffixed values are
+/// all skipped (the value class excludes `{`, `?`, `#`, whitespace, and angle
+/// brackets, and the alternation anchors on a leading `./` or `../`). A
+/// captured ref becomes a `SideEffect` import; an existing asset resolves to
+/// `ExternalFile` (no finding) and a genuinely-missing one surfaces as
+/// `unresolved-import` on the trusted resolver path.
+static TEMPLATE_ASSET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(
+        r#"(?si)<(?:img|source|video|audio|track|embed)\b(?:[^>"']|"[^"]*"|'[^']*')*?\s(?:src|poster)\s*=\s*(?:"((?:\./|\.\./)[^"<>{}?#\s]*)"|'((?:\./|\.\./)[^'<>{}?#\s]*)')"#,
+    )
+});
+
+/// Mask `<script>` / `<style>` blocks and HTML comments to equal-length spaces
+/// so a markup-region scan (asset refs) sees only the template, while byte
+/// offsets still map 1:1 into the original source for line/col reporting.
+fn mask_non_markup_regions(source: &str) -> String {
+    let mut masked = source.to_string();
+    let spans: Vec<_> = script_blocks(&masked).into_iter().map(|b| b.span).collect();
+    mask_spans(&mut masked, spans);
+    let spans: Vec<_> = style_blocks(&masked).into_iter().map(|b| b.span).collect();
+    mask_spans(&mut masked, spans);
+    let spans: Vec<_> = HTML_COMMENT_RE
+        .find_iter(&masked)
+        .map(|m| m.range())
+        .collect();
+    mask_spans(&mut masked, spans);
+    masked
+}
+
+/// Replace each of `spans` with spaces of the same byte length.
+fn mask_spans(text: &mut String, spans: Vec<std::ops::Range<usize>>) {
+    for span in spans {
+        let len = span.len();
+        text.replace_range(span, &" ".repeat(len));
+    }
+}
+
+/// Whether `pos` is inside one of the sorted, disjoint `ranges`.
+fn in_ranges(ranges: &[(usize, usize)], pos: usize) -> bool {
+    let index = ranges.partition_point(|&(_, end)| end <= pos);
+    ranges.get(index).is_some_and(|&(start, _)| start <= pos)
+}
+
+/// Collect static relative asset references from SFC markup as
+/// `(normalized_specifier, value_span)` pairs. See [`TEMPLATE_ASSET_RE`].
+fn collect_template_asset_refs(source: &str) -> Vec<(String, Span)> {
+    let masked = mask_non_markup_regions(source);
+    let mut refs = Vec::new();
+    for caps in TEMPLATE_ASSET_RE.captures_iter(&masked) {
+        let Some(value) = caps.get(1).or_else(|| caps.get(2)) else {
+            continue;
+        };
+        let raw = value.as_str();
+        if raw.is_empty() {
+            continue;
+        }
+        refs.push((
+            normalize_asset_url(raw),
+            Span::new(value.start() as u32, value.end() as u32),
+        ));
+    }
+    refs
+}
+
+fallow_types::flag_set! {
+    /// Flags for [`SfcScript`].
+    pub struct SfcScriptFlags {
+        /// Whether the script uses TypeScript (`lang="ts"` or `lang="tsx"`).
+        IS_TYPESCRIPT,
+        /// Whether the script uses JSX syntax (`lang="tsx"` or `lang="jsx"`).
+        IS_JSX,
+        /// Whether this script is a Vue `<script setup>` block.
+        IS_SETUP,
+        /// Whether this script is a Svelte module-context block.
+        IS_CONTEXT_MODULE,
+    }
+}
+
+/// An extracted `<script>` block from a Vue or Svelte SFC.
+pub struct SfcScript {
+    /// The script body text.
+    pub body: String,
+    /// Script language and component scope.
+    pub flags: SfcScriptFlags,
+    /// Byte offset of the script body within the full SFC source.
+    pub byte_offset: usize,
+    /// External script source path from `src` attribute.
+    pub src: Option<String>,
+    /// Span of the `src` attribute value in the full SFC source.
+    pub src_span: Option<Span>,
+    /// Type-parameter list from a `generic="..."` (Vue) or `generics="..."`
+    /// (Svelte) attribute on the script tag. Holds the bare constraint, no
+    /// surrounding angle brackets, e.g. `T extends Test<boolean>`.
+    pub generic_attr: Option<String>,
+}
+
+/// Extract all `<script>` blocks from a Vue/Svelte SFC source string.
+pub fn extract_sfc_scripts(source: &str) -> Vec<SfcScript> {
+    let comment_ranges: Vec<(usize, usize)> = HTML_COMMENT_RE
+        .find_iter(source)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+
+    script_blocks(source)
+        .into_iter()
+        .filter(|block| {
+            !in_ranges(&comment_ranges, block.span.start)
+                && crate::html::is_component_code_script_attrs(&source[block.attrs.clone()])
+        })
+        .map(|block| {
+            let attrs = &source[block.attrs.clone()];
+            let byte_offset = block.body.start;
+            let body = source[block.body].to_string();
+            let lang = LANG_ATTR_RE
+                .captures(attrs)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str());
+            let is_typescript = matches!(lang, Some("ts" | "tsx"));
+            let is_jsx = matches!(lang, Some("tsx" | "jsx"));
+            let src = SRC_ATTR_RE
+                .captures(attrs)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            let attrs_start = block.attrs.start;
+            let src_span = SRC_ATTR_RE.captures(attrs).and_then(|c| c.get(1)).map(|m| {
+                Span::new(
+                    (attrs_start + m.start()) as u32,
+                    (attrs_start + m.end()) as u32,
+                )
+            });
+            let is_setup = SETUP_ATTR_RE.is_match(attrs);
+            // Svelte module context: Svelte 4 `context="module"` OR Svelte 5's
+            // bare `module` attribute. Both scope declarations to the module
+            // script (not the instance), so `is_template_visible_script` returns
+            // false and the instance/module split for runes harvest is correct.
+            let is_context_module =
+                CONTEXT_MODULE_ATTR_RE.is_match(attrs) || SVELTE_MODULE_ATTR_RE.is_match(attrs);
+            let generic_attr = VUE_GENERIC_ATTR_RE
+                .captures(attrs)
+                .or_else(|| SVELTE_GENERICS_ATTR_RE.captures(attrs))
+                .and_then(|cap| cap.get(1).or_else(|| cap.get(2)))
+                .map(|m| m.as_str().to_string())
+                .filter(|value| !value.trim().is_empty());
+            SfcScript {
+                body,
+                flags: fallow_types::flag_set!(SfcScriptFlags {
+                    IS_TYPESCRIPT: is_typescript,
+                    IS_JSX: is_jsx,
+                    IS_SETUP: is_setup,
+                    IS_CONTEXT_MODULE: is_context_module,
+                }),
+                byte_offset,
+                src,
+                src_span,
+                generic_attr,
+            }
+        })
+        .collect()
+}
+
+/// An extracted `<style>` block from a Vue or Svelte SFC.
+pub struct SfcStyle {
+    /// The style body text (CSS / SCSS / Sass / Less / Stylus / PostCSS source).
+    pub body: String,
+    /// The `lang` attribute value (`scss`, `sass`, `less`, `stylus`, `postcss`, ...).
+    /// `None` for plain `<style>` (CSS).
+    pub lang: Option<String>,
+    /// External style source path from the `src` attribute (`<style src="./theme.scss">`).
+    pub src: Option<String>,
+    /// Span of the `src` attribute value in the full SFC source.
+    pub src_span: Option<Span>,
+    /// Byte offset of the style body within the full SFC source.
+    pub byte_offset: usize,
+}
+
+/// A source region extracted from a larger file while preserving the byte
+/// offset of the region body in the original source.
+pub struct SourceRegion {
+    /// Region body text.
+    pub body: String,
+    /// Byte offset of `body` within the original source.
+    pub byte_offset: usize,
+}
+
+/// Extract template markup regions from a Vue/Svelte SFC.
+///
+/// The returned regions exclude `<script>` blocks, `<style>` blocks, and HTML
+/// comments, so callers can tokenize authored markup without reading code or
+/// comments as template text. Offsets always point into the original SFC source.
+#[must_use]
+pub fn extract_sfc_template_regions(source: &str) -> Vec<SourceRegion> {
+    let mut ranges: Vec<(usize, usize)> = script_blocks(source)
+        .into_iter()
+        .chain(style_blocks(source))
+        .map(|block| block.span)
+        .chain(HTML_COMMENT_RE.find_iter(source).map(|m| m.range()))
+        .map(|span| (span.start, span.end))
+        .collect();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    ranges_to_gaps(source, &ranges)
+}
+
+/// Extract all `<style>` blocks from a Vue/Svelte SFC source string.
+///
+/// Mirrors [`extract_sfc_scripts`]: filters blocks inside HTML comments and
+/// captures the `lang` and `src` attributes so the caller can route the body to
+/// the right preprocessor's import scanner (currently only CSS / SCSS / Sass) or
+/// seed the `src` reference as a side-effect import.
+pub fn extract_sfc_styles(source: &str) -> Vec<SfcStyle> {
+    let comment_ranges: Vec<(usize, usize)> = HTML_COMMENT_RE
+        .find_iter(source)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+
+    style_blocks(source)
+        .into_iter()
+        .filter(|block| !in_ranges(&comment_ranges, block.span.start))
+        .map(|block| {
+            let attrs = &source[block.attrs.clone()];
+            let byte_offset = block.body.start;
+            let body = source[block.body].to_string();
+            let lang = LANG_ATTR_RE
+                .captures(attrs)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            let src = SRC_ATTR_RE
+                .captures(attrs)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            let attrs_start = block.attrs.start;
+            let src_span = SRC_ATTR_RE.captures(attrs).and_then(|c| c.get(1)).map(|m| {
+                Span::new(
+                    (attrs_start + m.start()) as u32,
+                    (attrs_start + m.end()) as u32,
+                )
+            });
+            SfcStyle {
+                body,
+                lang,
+                src,
+                src_span,
+                byte_offset,
+            }
+        })
+        .collect()
+}
+
+/// Turn masked `ranges` into the gap regions between them, preserving byte
+/// offsets. `ranges` must be sorted by start offset; unsorted input silently
+/// drops the gaps that precede an out-of-order range.
+pub(crate) fn ranges_to_gaps(source: &str, ranges: &[(usize, usize)]) -> Vec<SourceRegion> {
+    let mut regions = Vec::new();
+    let mut cursor = 0;
+    for &(start, end) in ranges {
+        if start > cursor {
+            push_region(source, cursor, start, &mut regions);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < source.len() {
+        push_region(source, cursor, source.len(), &mut regions);
+    }
+    regions
+}
+
+fn push_region(source: &str, start: usize, end: usize, regions: &mut Vec<SourceRegion>) {
+    let Some(body) = source.get(start..end) else {
+        return;
+    };
+    if body.trim().is_empty() {
+        return;
+    }
+    regions.push(SourceRegion {
+        body: body.to_string(),
+        byte_offset: start,
+    });
+}
+
+/// Check if a file path is a Vue or Svelte SFC (`.vue` or `.svelte`).
+#[must_use]
+pub fn is_sfc_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext == "vue" || ext == "svelte")
+}
+
+/// Parse an SFC file by extracting and combining all `<script>` and `<style>` blocks.
+#[cfg(test)]
+fn parse_sfc_to_module(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    need_complexity: bool,
+) -> ModuleInfo {
+    parse_sfc_to_module_with_mode(
+        file_id,
+        path,
+        source,
+        content_hash,
+        need_complexity,
+        crate::module_parse::ExtractionGates::STANDARD,
+    )
+}
+
+/// A block of a file with more than one script block marks each callee root
+/// that resolves to a local binding, because another block can import the
+/// name. Keep the mark only where a value import of the file has the name,
+/// so a plain local call has the same fact as in a file with one block.
+fn keep_local_roots_of_hidden_imports(combined: &mut ModuleInfo) {
+    let value_imports: FxHashSet<&str> = combined
+        .imports
+        .iter()
+        .filter(|import| !import.is_type_only)
+        .map(|import| import.local_name())
+        .collect();
+    for callee in &mut combined.callee_uses {
+        let head = callee
+            .callee_path
+            .split_once('.')
+            .map_or(callee.callee_path.as_str(), |(head, _)| head);
+        if callee.root_local && !value_imports.contains(head) {
+            callee.root_local = false;
+        }
+    }
+}
+
+pub(crate) fn parse_sfc_to_module_with_mode(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    need_complexity: bool,
+    gates: crate::module_parse::ExtractionGates,
+) -> ModuleInfo {
+    let scripts = extract_sfc_scripts(source);
+    let styles = extract_sfc_styles(source);
+    let kind = sfc_kind(path);
+    let mut combined = empty_sfc_module(file_id, source, content_hash);
+    let mut template_visible_imports: FxHashSet<String> = FxHashSet::default();
+    let mut template_visible_bound_targets: FxHashMap<String, String> = FxHashMap::default();
+    let mut template_visible_iterable_types: FxHashMap<String, String> = FxHashMap::default();
+    let mut props_return_binding: Option<String> = None;
+    let mut emit_return_binding: Option<String> = None;
+    let mut shared_scope_references = SharedScopeReferences::for_blocks(scripts.len());
+    let mut script_binding_context = crate::template_usage::ScriptBindingContext::default();
+    let has_setup_script = scripts
+        .iter()
+        .any(|script| script.flags.contains(SfcScriptFlags::IS_SETUP));
+    let mut html_template_assets = Vec::new();
+
+    for script in &scripts {
+        merge_script_into_module(&mut SfcScriptMergeInput {
+            kind,
+            script,
+            has_setup_script,
+            shares_imports: scripts.len() > 1,
+            combined: &mut combined,
+            shared_scope_references: &mut shared_scope_references,
+            template_visible_imports: &mut template_visible_imports,
+            template_visible_bound_targets: &mut template_visible_bound_targets,
+            template_visible_iterable_types: &mut template_visible_iterable_types,
+            props_return_binding: &mut props_return_binding,
+            emit_return_binding: &mut emit_return_binding,
+            script_binding_context: &mut script_binding_context,
+            html_template_assets: &mut html_template_assets,
+            need_complexity,
+            gates,
+        });
+    }
+    if scripts.len() > 1 {
+        credit_shared_scope_references(&shared_scope_references, &mut combined);
+        keep_local_roots_of_hidden_imports(&mut combined);
+    }
+
+    for style in &styles {
+        merge_style_into_module(style, &mut combined);
+    }
+
+    // Whole-object prop/attr spread in the template (`v-bind="$attrs"`,
+    // `v-bind="$props"`, `v-bind="props"`) can consume a prop indirectly, so the
+    // `unused-component-prop` detector must abstain on the whole file.
+    if kind == SfcKind::Vue
+        && !combined.component_props().is_empty()
+        && PROPS_ATTRS_SPREAD_RE.is_match(source)
+    {
+        combined.update_sfc_facts(|facts| facts.has_props_attrs_fallthrough = true);
+    }
+
+    // The template can call `$emit` and the `defineEmits()` binding. A template in
+    // another language (`lang="pug"`) is not scanned, so the component abstains.
+    if kind == SfcKind::Vue && !combined.component_emits().is_empty() {
+        combined.update_sfc_facts(|facts| {
+            facts.has_dynamic_emit |= crate::sfc_template::vue_template_is_not_html(source);
+        });
+        script_binding_context
+            .emit_bindings
+            .insert("$emit".to_string());
+        script_binding_context
+            .emit_bindings
+            .extend(emit_return_binding.iter().cloned());
+    }
+
+    apply_template_usage(TemplateUsageInput {
+        kind,
+        source,
+        script_binding_context,
+        template_visible_imports,
+        template_visible_bound_targets,
+        template_visible_iterable_types: &template_visible_iterable_types,
+        props_return_binding: props_return_binding.as_deref(),
+        credit_load_data: kind == SfcKind::Svelte && is_sveltekit_route_data_component(path),
+        combined: &mut combined,
+        html_template_assets: &mut html_template_assets,
+    });
+
+    if need_complexity {
+        append_template_complexity(kind, source, &mut combined);
+    }
+
+    // Harvest Svelte template `on:<name>` listener bindings on component tags
+    // into the per-file listened set; the `unused-svelte-event` detector unions
+    // these project-wide to decide which dispatched events are dead. The name
+    // is an attribute name, which the snippet visitor cannot see.
+    if kind == SfcKind::Svelte {
+        combined.update_sfc_facts(|facts| {
+            facts.svelte_listened_events =
+                crate::sfc_template::collect_svelte_listened_events(source);
+        });
+    }
+
+    append_template_asset_imports(source, &html_template_assets, &mut combined);
+    dedup_import_binding_lists(&mut combined);
+    if gates.component_contracts {
+        apply_component_contracts(kind, source, &mut combined);
+    }
+
+    combined
+}
+
+/// Append the synthetic `<template>` complexity entry for the SFC. Counts
+/// template control flow (`v-if`/`v-for`, `{#if}`/`{#each}`) and
+/// bound-expression/interpolation complexity so a template-heavy SFC is not
+/// scored as artificially simple. The scanners mask `<script>`/`<style>`/comments,
+/// so script control flow is NOT double-counted (it is scored by
+/// `translate_script_complexity`). Mirrors Angular's synthetic entry; no new rule
+/// or threshold, the entry folds into the existing complexity aggregate.
+fn append_template_complexity(kind: SfcKind, source: &str, combined: &mut ModuleInfo) {
+    match kind {
+        SfcKind::Vue => {
+            combined.complexity.extend(
+                crate::template_complexity::compute_vue_template_complexity(source),
+            );
+        }
+        // Svelte yields the `<template>` unit plus one `<snippet:NAME>` unit
+        // per top-level `{#snippet}` block.
+        SfcKind::Svelte => combined
+            .complexity
+            .extend(crate::template_complexity::compute_svelte_template_complexity(source)),
+    }
+}
+
+/// Sort and dedup the per-script import-binding accumulator lists so the merged
+/// SFC module reports each binding once in a stable order.
+fn dedup_import_binding_lists(combined: &mut ModuleInfo) {
+    combined.unused_import_bindings.sort_unstable();
+    combined.unused_import_bindings.dedup();
+    combined.type_referenced_import_bindings.sort_unstable();
+    combined.type_referenced_import_bindings.dedup();
+    combined.value_referenced_import_bindings.sort_unstable();
+    combined.value_referenced_import_bindings.dedup();
+    combined.update_resolver_facts(|facts| {
+        facts.auto_import_candidates.sort_unstable();
+        facts.auto_import_candidates.dedup();
+    });
+}
+
+fn sfc_kind(path: &Path) -> SfcKind {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("vue") {
+        SfcKind::Vue
+    } else {
+        SfcKind::Svelte
+    }
+}
+
+/// SvelteKit route components receive a `data` prop populated by the route's
+/// `load()` return object. This predicate gates the `data`-as-template-root
+/// credit (unused-load-data-key Primitive B) to exactly those files. It matches
+/// `+page.svelte` / `+layout.svelte` AND their layout-reset variants
+/// (`+page@.svelte`, `+page@named.svelte`, `+page@(group).svelte`, and the
+/// `+layout@...` forms), all of which still receive the `data` prop. `+error.svelte`
+/// is excluded (it receives `$page.error`, not the `load()` `data` prop), and a
+/// non-route file like `+pageHelper.svelte` is excluded by the grammar (the part
+/// after `+page` must be empty or start with `@`). The leading `+` is a
+/// SvelteKit-only filename convention, so no ordinary `.svelte` component matches.
+fn is_sveltekit_route_data_component(path: &Path) -> bool {
+    let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".svelte"))
+    else {
+        return false;
+    };
+    ["+page", "+layout"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+    })
+}
+
+fn empty_sfc_module(file_id: FileId, source: &str, content_hash: u64) -> ModuleInfo {
+    let parsed = crate::suppress_literals::parse_sfc_suppressions(source);
+
+    crate::module_info::non_js_module_info(crate::module_info::NonJsModuleInfoInput {
+        file_id,
+        content_hash,
+        source,
+        parsed_suppressions: parsed,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    })
+}
+
+#[path = "sfc_component_contracts.rs"]
+mod component_contracts_apply;
+#[path = "sfc_script_merge.rs"]
+mod script_merge;
+#[path = "sfc_template_asset_imports.rs"]
+mod template_asset_imports;
+#[path = "sfc_template_usage_apply.rs"]
+mod template_usage_apply;
+use component_contracts_apply::apply_component_contracts;
+pub(crate) use script_merge::translate_script_complexity;
+use script_merge::{
+    SfcScriptMergeInput, SharedScopeReferences, credit_shared_scope_references,
+    merge_script_into_module,
+};
+use template_asset_imports::append_template_asset_imports;
+use template_usage_apply::{TemplateUsageInput, apply_template_usage};
+
+/// Compute and merge this script's import-binding usage (unused / type- and
+/// value-referenced) plus auto-import candidates into `combined`. A
+/// `generic="..."` attribute re-parses an augmented body so a type-only import
+/// consumed solely inside the constraint stays classified as type-referenced.
+///
+/// The re-parse recomputes the whole verdict, so it is handed the
+/// `import X = require('./x')` locals as well: those live outside `imports`,
+/// and without them such a binding would keep crediting its target on a
+/// `generic="..."` script while the plain `<script setup>` next to it reports
+/// (issue #2365).
+fn merge_script_binding_usage(
+    input: &mut SfcScriptMergeInput<'_>,
+    allocator: &Allocator,
+    imports: &[ImportInfo],
+    import_equals_bindings: &[String],
+    semantic_usage: crate::parse::SemanticUsage,
+) {
+    let augmented_body = build_generic_attr_probe_source(input.script);
+    let binding_usage = if let Some(augmented) = augmented_body.as_deref() {
+        let augmented_return =
+            Parser::new(allocator, augmented, source_type_for_script(input.script)).parse();
+        let mut probe = compute_import_binding_usage(
+            &augmented_return.program,
+            imports,
+            import_equals_bindings,
+            &FxHashSet::default(),
+        );
+        input
+            .shared_scope_references
+            .record_references(input.kind, &mut probe);
+        probe.import_binding_usage
+    } else {
+        semantic_usage.import_binding_usage
+    };
+    let auto_import_candidates = semantic_usage.auto_import_candidates;
+    crate::parse::append_declaration_merge_facts(
+        &mut input.combined.semantic_facts,
+        semantic_usage.declaration_merges,
+        input.script.byte_offset as u32,
+    );
+    input
+        .combined
+        .unused_import_bindings
+        .extend(binding_usage.unused.iter().cloned());
+    input
+        .combined
+        .type_referenced_import_bindings
+        .extend(binding_usage.type_referenced.iter().cloned());
+    input
+        .combined
+        .value_referenced_import_bindings
+        .extend(binding_usage.value_referenced.iter().cloned());
+    input.combined.update_resolver_facts(|facts| {
+        facts.auto_import_candidates.extend(auto_import_candidates);
+    });
+}
+
+/// Carry an instance script's import locals and binding-target names into the
+/// template-visible sets (dropping empty locals and `this.`-prefixed targets) so
+/// the template scanner can credit them.
+fn harvest_template_visible_bindings(
+    input: &mut SfcScriptMergeInput<'_>,
+    extractor: &ModuleInfoExtractor,
+) {
+    input.template_visible_imports.extend(
+        extractor
+            .imports
+            .iter()
+            .filter(|import| !import.local_name().is_empty())
+            .map(|import| import.local_name().to_owned()),
+    );
+    input.template_visible_bound_targets.extend(
+        extractor
+            .binding_target_names()
+            .iter()
+            .filter(|(local, _)| !local.starts_with("this."))
+            .filter_map(|(local, target)| {
+                target
+                    .class_name()
+                    .map(|class_name| (local.clone(), class_name.to_string()))
+            }),
+    );
+    // Array / reactive-array binding element classes, so the Vue template
+    // scanner can type a `v-for` loop variable to its source's element class
+    // (issue #1707). `this.`-filtered for parity with bound targets.
+    input.template_visible_iterable_types.extend(
+        extractor
+            .array_binding_element_types()
+            .iter()
+            .filter(|(local, _)| !local.starts_with("this."))
+            .map(|(local, element)| (local.clone(), element.clone())),
+    );
+}
+
+/// Harvest Svelte 5 `$props()` declared props from an instance `<script>`
+/// program into `combined.component_props` (reusing the Vue IR + abstain flags),
+/// remapping each prop's body-relative span onto the SFC source via `byte_offset`.
+fn merge_svelte_props_into(
+    combined: &mut ModuleInfo,
+    program: &oxc_ast::ast::Program<'_>,
+    byte_offset: usize,
+) {
+    let harvest = crate::sfc_props::harvest_svelte_props(program);
+    combined.update_sfc_facts(|facts| {
+        facts.has_unharvestable_props |= harvest.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS);
+        facts.has_props_attrs_fallthrough |= harvest
+            .flags
+            .contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
+        for mut prop in harvest.props {
+            prop.span_start += byte_offset as u32;
+            facts.component_props.push(prop);
+        }
+    });
+}
+
+/// Harvest Vue prop/emit declarations into `combined`, remapping body-relative
+/// spans onto the SFC source via the script byte offset. The `<script setup>`
+/// path harvests `defineProps` / `defineEmits` (and the `defineExpose` /
+/// `defineModel` abstain flags + return bindings); the non-setup path harvests
+/// the Options API `props:` / `emits:` (same IR, same abstain flags, same remap,
+/// only the harvest source differs).
+fn merge_vue_props_emits_into(
+    input: &mut SfcScriptMergeInput<'_>,
+    program: &oxc_ast::ast::Program<'_>,
+    extractor: &mut ModuleInfoExtractor,
+) {
+    let byte_offset = input.script.byte_offset as u32;
+    if input.script.flags.contains(SfcScriptFlags::IS_SETUP) {
+        apply_props_harvest(
+            input,
+            crate::sfc_props::harvest_define_props(program),
+            byte_offset,
+            extractor,
+        );
+        apply_emits_harvest(
+            input,
+            crate::sfc_props::harvest_define_emits(program),
+            byte_offset,
+        );
+    } else {
+        apply_props_harvest(
+            input,
+            crate::sfc_props::harvest_options_api_props(program),
+            byte_offset,
+            extractor,
+        );
+        apply_emits_harvest(
+            input,
+            crate::sfc_props::harvest_options_api_emits(program),
+            byte_offset,
+        );
+    }
+}
+
+/// Fold a prop harvest (setup `defineProps` or Options-API `props:`) into
+/// `combined`: copy the abstain flags and `defineProps` return binding, then push
+/// each prop with its span remapped onto the SFC source. The setup-only fields
+/// (`has_define_expose` / `has_define_model` / `props_return_binding`) default to
+/// `false`/`None` in the Options-API harvest, so the shared copy is inert there.
+fn apply_props_harvest(
+    input: &mut SfcScriptMergeInput<'_>,
+    harvest: crate::sfc_props::DefinePropsHarvest,
+    byte_offset: u32,
+    extractor: &mut ModuleInfoExtractor,
+) {
+    input.combined.update_sfc_facts(|facts| {
+        facts.has_unharvestable_props |= harvest.flags.contains(PropFlags::HAS_UNHARVESTABLE_PROPS);
+        facts.has_props_attrs_fallthrough |= harvest
+            .flags
+            .contains(PropFlags::HAS_PROPS_ATTRS_FALLTHROUGH);
+        facts.has_define_expose |= harvest.flags.contains(PropFlags::HAS_DEFINE_EXPOSE);
+        facts.has_define_model |= harvest.flags.contains(PropFlags::HAS_DEFINE_MODEL);
+        for mut prop in harvest.props {
+            prop.span_start += byte_offset;
+            facts.component_props.push(prop);
+        }
+    });
+    if let Some(binding) = harvest.props_return_binding {
+        *input.props_return_binding = Some(binding);
+    }
+    // Record each props array field's element class keyed `props.<field>` into the
+    // visitor's array-binding element-types map (issue #1711). This runs before
+    // `harvest_template_visible_bindings` reads that map into
+    // `template_visible_iterable_types`, so a `v-for="(util) of props.items"`
+    // matches the `"props.items"` key and types `util` to the element class.
+    // Over-credit only: the harvest records a field only when its type resolved
+    // to a non-builtin array element class, so this can never add a finding.
+    for (field_name, element_type) in harvest.props_array_element_types {
+        extractor
+            .array_binding_element_types_mut()
+            .insert(format!("props.{field_name}"), element_type);
+    }
+}
+
+/// Fold an emit harvest (setup `defineEmits` or Options-API `emits:`) into
+/// `combined`: copy the abstain flags and emit return binding, then push each
+/// emit with its span remapped onto the SFC source. The setup-only fields
+/// (`has_emit_whole_object_use` / `emit_binding`) default to `false`/`None` in
+/// the Options-API harvest, so the shared copy is inert there.
+fn apply_emits_harvest(
+    input: &mut SfcScriptMergeInput<'_>,
+    harvest: crate::sfc_props::DefineEmitsHarvest,
+    byte_offset: u32,
+) {
+    input.combined.update_sfc_facts(|facts| {
+        facts.has_unharvestable_emits |= harvest.has_unharvestable_emits;
+        facts.has_dynamic_emit |= harvest.has_dynamic_emit;
+        facts.has_emit_whole_object_use |= harvest.has_emit_whole_object_use;
+        for mut emit in harvest.emits {
+            emit.span_start += byte_offset;
+            facts.component_emits.push(emit);
+        }
+    });
+    if let Some(binding) = harvest.emit_binding {
+        *input.emit_return_binding = Some(binding);
+    }
+    input
+        .script_binding_context
+        .model_ref_events
+        .extend(harvest.model_refs);
+}
+
+fn add_script_src_import(module: &mut ModuleInfo, source: &str, source_span: Option<Span>) {
+    let span = source_span.unwrap_or_default();
+    module.imports.push(
+        ImportInfo::new(
+            normalize_asset_url(source),
+            ImportedName::SideEffect,
+            String::new(),
+        )
+        .with_spans(span, span, oxc_span::Span::default()),
+    );
+}
+
+/// `lang` attribute values whose body we know how to scan for `@import` /
+/// `@use` / `@forward` / `@plugin` directives. Plain `<style>` (no `lang`) is treated as
+/// CSS. `less`, `stylus`, and `postcss` bodies are NOT scanned because their
+/// import syntax differs (`@import (reference)` modifiers, etc.); their
+/// `<style src="...">` references are still seeded.
+fn scanned_style_syntax(lang: Option<&str>) -> Option<StyleSyntax> {
+    match lang {
+        None | Some("css") => Some(StyleSyntax::Css),
+        Some("scss") => Some(StyleSyntax::Scss),
+        Some("sass") => Some(StyleSyntax::Sass),
+        Some(_) => None,
+    }
+}
+
+fn merge_style_into_module(style: &SfcStyle, combined: &mut ModuleInfo) {
+    let syntax = scanned_style_syntax(style.lang.as_deref());
+    let is_scss = syntax.is_some_and(StyleSyntax::is_preprocessor);
+    let block_style = if is_scss {
+        StyleImport::Sass
+    } else {
+        StyleImport::Css
+    };
+    if let Some(src) = &style.src {
+        let span = style.src_span.unwrap_or_default();
+        combined.imports.push(
+            ImportInfo::new(
+                normalize_asset_url(src),
+                ImportedName::SideEffect,
+                String::new(),
+            )
+            .with_spans(span, span, oxc_span::Span::default())
+            .with_style(block_style),
+        );
+    }
+
+    let Some(syntax) = syntax else {
+        return;
+    };
+
+    let masked = crate::css_url::mask_style_block(&style.body, is_scss, combined);
+    let mut plugin_load_overrides = Vec::new();
+    for source in crate::css_imports::import_sources_from_masked(&masked, syntax) {
+        let source_span = Span::new(
+            style.byte_offset as u32 + source.span.start,
+            style.byte_offset as u32 + source.span.end,
+        );
+        if source.style == StyleImport::Plugin {
+            plugin_load_overrides.push(SemanticFact::ImportLoadKindOverride(
+                ImportLoadKindOverrideFact {
+                    span_start: source_span.start,
+                    kind: ImportLoadKind::BuildTime,
+                },
+            ));
+        }
+        combined.imports.push(
+            ImportInfo::new(
+                source.normalized,
+                if source.style == StyleImport::Plugin {
+                    ImportedName::Default
+                } else {
+                    ImportedName::SideEffect
+                },
+                String::new(),
+            )
+            .with_spans(source_span, source_span, oxc_span::Span::default())
+            .with_style(source.style.or(block_style)),
+        );
+    }
+    if !plugin_load_overrides.is_empty() {
+        let mut merged = std::mem::take(&mut combined.semantic_facts).to_vec();
+        merged.extend(plugin_load_overrides);
+        combined.semantic_facts = merged.into();
+    }
+}
+
+pub(crate) fn source_type_for_script(script: &SfcScript) -> SourceType {
+    source_type_for(
+        script.flags.contains(SfcScriptFlags::IS_TYPESCRIPT),
+        script.flags.contains(SfcScriptFlags::IS_JSX),
+    )
+}
+
+fn source_type_for(is_typescript: bool, is_jsx: bool) -> SourceType {
+    match (is_typescript, is_jsx) {
+        (true, true) => SourceType::tsx(),
+        (true, false) => SourceType::ts(),
+        (false, true) => SourceType::jsx(),
+        (false, false) => SourceType::mjs(),
+    }
+}
+
+/// Join the inline `<script>` blocks of a Vue or Svelte SFC into one program
+/// source for whole-file binding analysis.
+///
+/// The SFC compilers merge `<script>` and `<script setup>` (Vue) or the module
+/// and instance scripts (Svelte) into one module, so a binding in one block is
+/// visible in the other. Each `generic="..."` constraint is kept as an
+/// unexported type alias, so a type that only the constraint uses still has a
+/// reference. The result uses TypeScript when any block uses TypeScript.
+/// Returns `None` when the SFC has no inline script.
+#[must_use]
+pub fn sfc_merged_script_source(source: &str) -> Option<(String, SourceType)> {
+    let scripts: Vec<SfcScript> = extract_sfc_scripts(source)
+        .into_iter()
+        .filter(|script| script.src.is_none())
+        .collect();
+    if scripts.is_empty() {
+        return None;
+    }
+    let is_typescript = scripts
+        .iter()
+        .any(|script| script.flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    let is_jsx = scripts
+        .iter()
+        .any(|script| script.flags.contains(SfcScriptFlags::IS_JSX));
+    let mut merged = String::new();
+    for script in &scripts {
+        let body = build_generic_attr_probe_source(script);
+        merged.push_str(body.as_deref().unwrap_or(&script.body));
+        merged.push_str("\n;\n");
+    }
+    Some((merged, source_type_for(is_typescript, is_jsx)))
+}
+
+/// Build an augmented script body that pins the `generic="..."` constraint as
+/// a synthetic local type alias. The alias is unexported and uses a sentinel
+/// name so it can't collide with user code. Returns `None` when there is no
+/// generic attribute to pin (the common case), so callers fall back to the
+/// raw body without paying for a second parse. A probe past the nesting
+/// limits is also `None`, and it refuses the parse of the file.
+fn build_generic_attr_probe_source(script: &SfcScript) -> Option<String> {
+    let constraint = script.generic_attr.as_deref()?.trim();
+    let probe = format!(
+        "{}\n;type __FALLOW_GENERIC_ATTR_PROBE<{}> = unknown;\n",
+        script.body, constraint,
+    );
+    (!constraint.is_empty() && crate::nesting::fragment_within_limits(&probe)).then_some(probe)
+}
+
+/// Build the set of template-credited names: the template-visible imports plus
+/// each harvested prop name / destructure local, Vue's implicit `$props`, the
+/// `defineProps` return binding, and (for SvelteKit route components) the `data`
+/// load prop. Crediting a prop name against an import is inert.
+fn build_template_credited_set(
+    template_visible_imports: FxHashSet<String>,
+    props_return_binding: Option<&str>,
+    credit_load_data: bool,
+    combined: &ModuleInfo,
+) -> FxHashSet<String> {
+    let mut credited = template_visible_imports;
+    // unused-load-data-key Primitive B: a SvelteKit route component receives a
+    // `data` prop populated by the route's `load()` return object. Credit `data`
+    // as a recognized root so its template member accesses (`data.<key>`) are
+    // emitted for the cross-file load-data-key join, gated to route components.
+    if credit_load_data {
+        credited.insert("data".to_string());
+    }
+    if !combined.component_props().is_empty() {
+        for prop in combined.component_props() {
+            // Credit both the declared name (Vue exposes props by name in the
+            // template) and the destructure local (a renamed prop is used via it).
+            credited.insert(prop.name.clone());
+            credited.insert(prop.local.clone());
+        }
+        // Vue's implicit `$props` whole-props object is always available in a
+        // template; credit `$props.<name>` member accesses too.
+        credited.insert("$props".to_string());
+        if let Some(binding) = props_return_binding {
+            credited.insert(binding.to_string());
+        }
+    }
+    credited
+}
+
+/// Scan the template for usage of the credited names and bound targets into
+/// `seed`. For a SvelteKit route, the caller drops `data` from the bound
+/// targets so its template member accesses stay keyed on `data` (not remapped
+/// onto the generated `PageData` / `LayoutData` type) for the cross-file
+/// load-data join.
+fn compute_template_usage(
+    kind: SfcKind,
+    source: &str,
+    credited: &FxHashSet<String>,
+    template_visible_bound_targets: &FxHashMap<String, String>,
+    template_visible_iterable_types: &FxHashMap<String, String>,
+    seed: crate::template_usage::TemplateUsage,
+) -> crate::template_usage::TemplateUsage {
+    crate::sfc_template::collect_template_usage_seeded(
+        kind,
+        source,
+        credited,
+        template_visible_bound_targets,
+        template_visible_iterable_types,
+        seed,
+    )
+}
+
+/// Mark each harvested prop `used_in_template` when the template references it by
+/// bare name (destructure form) or via a `<props>.<name>` / `$props.<name>`
+/// member access. A bare reference to a custom `defineProps` return binding as a
+/// whole object means abstain on the whole file (`has_props_attrs_fallthrough`).
+fn apply_prop_template_credit(
+    template_usage: &crate::template_usage::TemplateUsage,
+    props_return_binding: Option<&str>,
+    combined: &mut ModuleInfo,
+) {
+    if let Some(facts) = &mut combined.sfc_facts
+        && !facts.component_props.is_empty()
+    {
+        let member_used: FxHashSet<&str> = template_usage
+            .member_accesses
+            .iter()
+            .filter(|access| {
+                access.object == "$props"
+                    || props_return_binding.is_some_and(|binding| access.object == binding)
+            })
+            .map(|access| access.member.as_str())
+            .collect();
+        for prop in &mut facts.component_props {
+            if template_usage.used_bindings.contains(&prop.name)
+                || template_usage.used_bindings.contains(&prop.local)
+                || member_used.contains(prop.name.as_str())
+            {
+                prop.used_in_template = true;
+            }
+        }
+    }
+
+    if let Some(binding) = props_return_binding
+        && (template_usage.used_bindings.contains(binding)
+            || template_usage
+                .whole_object_uses
+                .iter()
+                .any(|used| used == binding))
+    {
+        combined.update_sfc_facts(|facts| facts.has_props_attrs_fallthrough = true);
+    }
+}
+
+/// Record each markup read `ns.Name` of a namespace import as a whole use of
+/// `Name`. The template scan keeps only the first member of a chain, so the
+/// member pass cannot see which enum member `ns.Status.Closed` reads.
+fn credit_template_namespace_reads(
+    accesses: &[fallow_types::extract::MemberAccess],
+    combined: &mut ModuleInfo,
+) {
+    use fallow_types::extract::{NamespaceMemberUseFact, SemanticFact};
+
+    let namespaces: FxHashSet<&str> = combined
+        .imports
+        .iter()
+        .filter(|import| matches!(import.imported_name(), ImportedName::Namespace))
+        .map(|import| import.local_name())
+        .collect();
+    let facts: Vec<SemanticFact> = accesses
+        .iter()
+        .filter(|access| namespaces.contains(access.object.as_str()))
+        .map(|access| {
+            SemanticFact::NamespaceMemberUse(NamespaceMemberUseFact {
+                object: access.object.clone(),
+                path: access.member.clone(),
+                whole: true,
+                class_field: false,
+            })
+        })
+        .collect();
+    if !facts.is_empty() {
+        let mut semantic_facts = std::mem::take(&mut combined.semantic_facts).to_vec();
+        semantic_facts.extend(facts);
+        combined.semantic_facts = semantic_facts.into();
+    }
+}
+
+/// Drain the scanned template usage into `combined`: retain unused-import
+/// bindings the template did not consume, extend member accesses / whole-object
+/// uses / security sinks, and fold unresolved tag names into auto-import
+/// candidates (sorted + deduped).
+fn merge_template_usage_into_combined(
+    template_usage: crate::template_usage::TemplateUsage,
+    combined: &mut ModuleInfo,
+) {
+    combined.unused_import_bindings.retain(|binding| {
+        !template_usage.used_bindings.contains(binding)
+            && !template_usage.type_bindings.contains(binding)
+    });
+    if !template_usage.type_bindings.is_empty() {
+        for import in &combined.imports {
+            let name = import.local_name();
+            if template_usage.type_bindings.contains(name) {
+                combined
+                    .type_referenced_import_bindings
+                    .push(name.to_owned());
+                if template_usage.used_bindings.contains(name) {
+                    combined
+                        .value_referenced_import_bindings
+                        .push(name.to_owned());
+                }
+            }
+        }
+    }
+    credit_template_namespace_reads(&template_usage.member_accesses, combined);
+    let mut member_accesses = std::mem::take(&mut combined.member_accesses).to_vec();
+    member_accesses.extend(template_usage.member_accesses);
+    combined.member_accesses = member_accesses.into();
+    let mut whole_object_uses = std::mem::take(&mut combined.whole_object_uses).to_vec();
+    whole_object_uses.extend(template_usage.whole_object_uses);
+    combined.whole_object_uses = whole_object_uses.into();
+    combined.update_security_facts(|facts| {
+        facts.security_sinks.extend(template_usage.security_sinks);
+    });
+    if !template_usage.unresolved_tag_names.is_empty() {
+        let mut names: Vec<String> = template_usage.unresolved_tag_names.into_iter().collect();
+        names.sort_unstable();
+        combined.update_resolver_facts(|facts| {
+            facts.auto_import_candidates.extend(names);
+            facts.auto_import_candidates.dedup();
+        });
+    }
+}
+
+fn is_template_visible_script(kind: SfcKind, script: &SfcScript) -> bool {
+    match kind {
+        SfcKind::Vue => script.flags.contains(SfcScriptFlags::IS_SETUP),
+        SfcKind::Svelte => !script.flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE),
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use fallow_types::extract::{
+        ClassThisMemberAccessFact, ClassThisWholeObjectUseFact, SemanticFactView,
+    };
+
+    #[test]
+    fn merged_script_source_joins_inline_blocks_as_typescript() {
+        let source = r#"<script>export const a = 1;</script>
+<script setup lang="ts" generic="T extends Item">defineProps<{ a: T }>();</script>
+<script src="./external.ts"></script>"#;
+        let (merged, source_type) =
+            sfc_merged_script_source(source).expect("inline scripts give a source");
+        assert!(source_type.is_typescript());
+        assert!(merged.contains("export const a = 1;"));
+        assert!(merged.contains("defineProps<{ a: T }>();"));
+        assert!(merged.contains("<T extends Item>"));
+        assert!(!merged.contains("external"));
+    }
+
+    #[test]
+    fn merged_script_source_is_none_without_inline_script() {
+        assert!(sfc_merged_script_source("<template><div /></template>").is_none());
+        assert!(sfc_merged_script_source(r#"<script src="./a.ts"></script>"#).is_none());
+    }
+
+    #[test]
+    fn is_sfc_file_vue() {
+        assert!(is_sfc_file(Path::new("App.vue")));
+    }
+
+    #[test]
+    fn is_sfc_file_svelte() {
+        assert!(is_sfc_file(Path::new("Counter.svelte")));
+    }
+
+    #[test]
+    fn is_sfc_file_rejects_ts() {
+        assert!(!is_sfc_file(Path::new("utils.ts")));
+    }
+
+    #[test]
+    fn single_plain_script() {
+        let scripts = extract_sfc_scripts("<script>const x = 1;</script>");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].body, "const x = 1;");
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_JSX));
+        assert!(scripts[0].src.is_none());
+    }
+
+    #[test]
+    fn single_ts_script() {
+        let scripts = extract_sfc_scripts(r#"<script lang="ts">const x: number = 1;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_JSX));
+    }
+
+    #[test]
+    fn single_tsx_script() {
+        let scripts = extract_sfc_scripts(r#"<script lang="tsx">const el = <div />;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_JSX));
+    }
+
+    #[test]
+    fn single_jsx_script() {
+        let scripts = extract_sfc_scripts(r#"<script lang="jsx">const el = <div />;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_JSX));
+    }
+
+    // -- Svelte module-context recognition (W1.1 piece 1) ----------------------
+
+    #[test]
+    fn svelte4_context_module_is_module_context() {
+        let scripts =
+            extract_sfc_scripts(r#"<script context="module">export const x = 1;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE));
+    }
+
+    #[test]
+    fn svelte5_bare_module_attr_is_module_context() {
+        let scripts = extract_sfc_scripts(r"<script module>export const x = 1;</script>");
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE));
+    }
+
+    #[test]
+    fn svelte5_module_with_lang_is_module_context() {
+        let scripts =
+            extract_sfc_scripts(r#"<script module lang="ts">export const x = 1;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE));
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    }
+
+    #[test]
+    fn plain_script_is_not_module_context() {
+        let scripts = extract_sfc_scripts(r"<script>const x = 1;</script>");
+        assert_eq!(scripts.len(), 1);
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE));
+    }
+
+    #[test]
+    fn data_module_attr_is_not_module_context() {
+        // The `(?:^|\s)module(?:\s|$|=)` anchor must not match `data-module`.
+        let scripts =
+            extract_sfc_scripts(r#"<script data-module="x" lang="ts">const x = 1;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(!scripts[0].flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE));
+    }
+
+    #[test]
+    fn bare_module_script_is_not_template_visible() {
+        // AC-2: a bare `<script module>` is scoped as module context, so its
+        // imports are NOT credited as template-visible (matching `context="module"`).
+        let module_script = SfcScript {
+            body: String::new(),
+            flags: SfcScriptFlags::IS_CONTEXT_MODULE,
+            byte_offset: 0,
+            src: None,
+            src_span: None,
+            generic_attr: None,
+        };
+        assert!(!is_template_visible_script(SfcKind::Svelte, &module_script));
+        let instance_script = SfcScript {
+            flags: module_script
+                .flags
+                .without(SfcScriptFlags::IS_CONTEXT_MODULE),
+            ..module_script
+        };
+        assert!(is_template_visible_script(
+            SfcKind::Svelte,
+            &instance_script
+        ));
+    }
+
+    #[test]
+    fn data_src_not_treated_as_src() {
+        let scripts =
+            extract_sfc_scripts(r#"<script lang="ts" data-src="./nope.ts">const x = 1;</script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].src.is_none());
+    }
+
+    #[test]
+    fn spanning_comment_filters_script() {
+        let source = r#"
+<!-- disabled:
+<script lang="ts">import { bad } from 'bad';</script>
+-->
+<script lang="ts">const ok = true;</script>
+"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].body.contains("ok"));
+    }
+
+    #[test]
+    fn string_containing_comment_markers_not_corrupted() {
+        let source = r#"
+<script setup lang="ts">
+const marker = "<!-- not a comment -->";
+import { ref } from 'vue';
+</script>
+"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].body.contains("import"));
+    }
+
+    #[test]
+    fn nested_generic_attr() {
+        let source = r#"<script setup lang="ts" generic="T extends Map<string, Set<number>>">const x = 1;</script>"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].body, "const x = 1;");
+    }
+
+    #[test]
+    fn lang_single_quoted() {
+        let scripts = extract_sfc_scripts("<script lang='ts'>const x = 1;</script>");
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    }
+
+    #[test]
+    fn uppercase_script_tag() {
+        let scripts = extract_sfc_scripts(r#"<SCRIPT lang="ts">const x = 1;</SCRIPT>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    }
+
+    #[test]
+    fn no_script_block() {
+        let scripts = extract_sfc_scripts("<template><div>Hello</div></template>");
+        assert!(scripts.is_empty());
+    }
+
+    #[test]
+    fn empty_script_body() {
+        let scripts = extract_sfc_scripts(r#"<script lang="ts"></script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].body.is_empty());
+    }
+
+    #[test]
+    fn byte_offset_is_set() {
+        let source = r#"<template><div/></template><script lang="ts">code</script>"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 1);
+        let offset = scripts[0].byte_offset;
+        assert_eq!(&source[offset..offset + 4], "code");
+    }
+
+    #[test]
+    fn script_with_extra_attributes() {
+        let scripts = extract_sfc_scripts(
+            r#"<script lang="ts" id="app" type="module" data-custom="val">const x = 1;</script>"#,
+        );
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(scripts[0].src.is_none());
+    }
+
+    #[test]
+    fn multiple_script_blocks_exports_combined() {
+        let source = r#"
+<script lang="ts">
+export const version = '1.0';
+</script>
+<script setup lang="ts">
+import { ref } from 'vue';
+const count = ref(0);
+</script>
+"#;
+        let info = parse_sfc_to_module(FileId(0), Path::new("Dual.vue"), source, 0, false);
+        assert!(
+            info.exports
+                .iter()
+                .any(|e| matches!(&e.name, crate::ExportName::Named(n) if n == "version")),
+            "export from <script> block should be extracted"
+        );
+        assert!(
+            info.imports.iter().any(|i| i.source == "vue"),
+            "import from <script setup> block should be extracted"
+        );
+    }
+
+    #[test]
+    fn class_this_facts_survive_sfc_script_merge() {
+        let source = r#"
+<script lang="ts">
+export class Service {
+    client!: Client;
+
+    run() {
+        this.client.execute();
+        Object.keys(this.client);
+    }
+}
+</script>
+"#;
+        let info = parse_sfc_to_module(FileId(0), Path::new("Service.vue"), source, 0, false);
+        let facts = SemanticFactView::new(&info.semantic_facts, &info.member_accesses);
+
+        assert_eq!(
+            facts.class_this_member_accesses(),
+            vec![ClassThisMemberAccessFact {
+                class_local_name: "Service".to_string(),
+                object: "this.client".to_string(),
+                member: "execute".to_string(),
+            }]
+        );
+        assert_eq!(
+            facts.class_this_whole_object_uses(),
+            vec![ClassThisWholeObjectUseFact {
+                class_local_name: "Service".to_string(),
+                object: "this.client".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn multiline_html_comment_filters_all_script_blocks_inside() {
+        let source = r#"
+<!--
+  This whole section is disabled:
+  <script lang="ts">import { bad1 } from 'bad1';</script>
+  <script lang="ts">import { bad2 } from 'bad2';</script>
+-->
+<script lang="ts">import { good } from 'good';</script>
+"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].body.contains("good"));
+    }
+
+    #[test]
+    fn script_src_generates_side_effect_import() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("External.vue"),
+            r#"<script src="./external-logic.ts" lang="ts"></script>"#,
+            0,
+            false,
+        );
+        assert!(
+            info.imports
+                .iter()
+                .any(|i| i.source == "./external-logic.ts"
+                    && matches!(i.imported_name(), ImportedName::SideEffect)),
+            "script src should generate a side-effect import"
+        );
+    }
+
+    #[test]
+    fn parse_sfc_no_script_returns_empty_module() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Empty.vue"),
+            "<template><div>Hello</div></template>",
+            42,
+            false,
+        );
+        assert!(info.imports.is_empty());
+        assert!(info.exports.is_empty());
+        assert_eq!(info.content_hash, 42);
+        assert_eq!(info.file_id, FileId(0));
+    }
+
+    #[test]
+    fn parse_sfc_has_suppressions() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Suppressions.vue"),
+            r#"<script lang="ts">
+// fallow-ignore-file
+export const foo = 1;
+</script>"#,
+            0,
+            false,
+        );
+        assert!(!info.suppressions.is_empty());
+    }
+
+    #[test]
+    fn is_sfc_file_rejects_no_extension() {
+        assert!(!is_sfc_file(Path::new("Makefile")));
+    }
+
+    #[test]
+    fn is_sfc_file_rejects_mdx() {
+        assert!(!is_sfc_file(Path::new("post.mdx")));
+    }
+
+    #[test]
+    fn is_sfc_file_rejects_css() {
+        assert!(!is_sfc_file(Path::new("styles.css")));
+    }
+
+    #[test]
+    fn multiple_script_blocks_both_have_offsets() {
+        let source = r#"<script lang="ts">const a = 1;</script>
+<script setup lang="ts">const b = 2;</script>"#;
+        let scripts = extract_sfc_scripts(source);
+        assert_eq!(scripts.len(), 2);
+        let offset0 = scripts[0].byte_offset;
+        let offset1 = scripts[1].byte_offset;
+        assert_eq!(
+            &source[offset0..offset0 + "const a = 1;".len()],
+            "const a = 1;"
+        );
+        assert_eq!(
+            &source[offset1..offset1 + "const b = 2;".len()],
+            "const b = 2;"
+        );
+    }
+
+    #[test]
+    fn script_with_src_and_lang() {
+        let scripts = extract_sfc_scripts(r#"<script src="./logic.ts" lang="tsx"></script>"#);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].src.as_deref(), Some("./logic.ts"));
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+        assert!(scripts[0].flags.contains(SfcScriptFlags::IS_JSX));
+    }
+
+    #[test]
+    fn extract_style_block_lang_scss() {
+        let source = r#"<template/><style lang="scss">@import 'Foo';</style>"#;
+        let styles = extract_sfc_styles(source);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].lang.as_deref(), Some("scss"));
+        assert!(styles[0].body.contains("@import"));
+        assert!(styles[0].src.is_none());
+    }
+
+    #[test]
+    fn extract_style_block_with_src() {
+        let source = r#"<style src="./theme.scss" lang="scss"></style>"#;
+        let styles = extract_sfc_styles(source);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].src.as_deref(), Some("./theme.scss"));
+        assert_eq!(styles[0].lang.as_deref(), Some("scss"));
+    }
+
+    #[test]
+    fn extract_style_block_plain_no_lang() {
+        let source = r"<style>.foo { color: red; }</style>";
+        let styles = extract_sfc_styles(source);
+        assert_eq!(styles.len(), 1);
+        assert!(styles[0].lang.is_none());
+    }
+
+    #[test]
+    fn extract_multiple_style_blocks() {
+        let source = r#"<style lang="scss">@import 'a';</style>
+<style scoped lang="scss">@import 'b';</style>"#;
+        let styles = extract_sfc_styles(source);
+        assert_eq!(styles.len(), 2);
+    }
+
+    #[test]
+    fn style_block_inside_html_comment_filtered() {
+        let source = r#"<!-- <style lang="scss">@import 'bad';</style> -->
+<style lang="scss">@import 'good';</style>"#;
+        let styles = extract_sfc_styles(source);
+        assert_eq!(styles.len(), 1);
+        assert!(styles[0].body.contains("good"));
+    }
+
+    #[test]
+    fn parse_sfc_extracts_style_imports_with_style_syntax() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Foo.vue"),
+            r#"<template/><style lang="scss">@import 'Foo';</style>"#,
+            0,
+            false,
+        );
+        let style_import = info
+            .imports
+            .iter()
+            .find(|i| i.source == "./Foo")
+            .expect("scss @import 'Foo' should be normalized to ./Foo");
+        assert_eq!(style_import.style, StyleImport::Sass);
+        assert!(matches!(
+            style_import.imported_name(),
+            ImportedName::SideEffect
+        ));
+    }
+
+    #[test]
+    fn parse_sfc_extracts_style_plugin_as_default_import() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Foo.vue"),
+            r#"<template/><style>@import "./reset.css"; @plugin "./tailwind-plugin.js";</style>"#,
+            0,
+            false,
+        );
+        let style_import = info
+            .imports
+            .iter()
+            .find(|i| i.source == "./reset.css")
+            .expect("style @import should create an import");
+        let plugin_import = info
+            .imports
+            .iter()
+            .find(|i| i.source == "./tailwind-plugin.js")
+            .expect("style @plugin should create an import");
+        assert_eq!(style_import.style, StyleImport::Css);
+        assert_eq!(plugin_import.style, StyleImport::Plugin);
+        assert!(matches!(
+            plugin_import.imported_name(),
+            ImportedName::Default
+        ));
+        let build_time_spans: Vec<u32> = info
+            .semantic_facts
+            .iter()
+            .filter_map(|fact| match fact {
+                fallow_types::extract::SemanticFact::ImportLoadKindOverride(override_fact)
+                    if override_fact.kind == fallow_types::extract::ImportLoadKind::BuildTime =>
+                {
+                    Some(override_fact.span_start)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            build_time_spans.contains(&plugin_import.span.start),
+            "style @plugin import must carry a BuildTime load-kind override"
+        );
+        assert!(
+            !build_time_spans.contains(&style_import.span.start),
+            "style @import must not carry a BuildTime load-kind override"
+        );
+    }
+
+    #[test]
+    fn parse_sfc_extracts_style_src_with_style_syntax() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Bar.vue"),
+            r#"<style src="./Bar.scss" lang="scss"></style>"#,
+            0,
+            false,
+        );
+        let style_src = info
+            .imports
+            .iter()
+            .find(|i| i.source == "./Bar.scss")
+            .expect("<style src=\"./Bar.scss\"> should produce a side-effect import");
+        assert_eq!(style_src.style, StyleImport::Sass);
+    }
+
+    #[test]
+    fn parse_sfc_skips_unsupported_style_lang_body_but_keeps_src() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Baz.vue"),
+            r#"<style lang="postcss" src="./Baz.pcss">@custom-rule "skipped";</style>"#,
+            0,
+            false,
+        );
+        assert!(
+            info.imports.iter().any(|i| i.source == "./Baz.pcss"),
+            "src reference should still be seeded for unsupported lang"
+        );
+        assert!(
+            !info.imports.iter().any(|i| i.source.contains("skipped")),
+            "postcss body should not be scanned for @import directives"
+        );
+    }
+
+    fn asset_refs(source: &str) -> Vec<String> {
+        super::collect_template_asset_refs(source)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    #[test]
+    fn captures_static_relative_template_asset_refs() {
+        assert_eq!(
+            asset_refs(r#"<template><img src="./logo.png" /></template>"#),
+            vec!["./logo.png".to_string()]
+        );
+        assert_eq!(
+            asset_refs(r#"<source src="../media/clip.mp4">"#),
+            vec!["../media/clip.mp4".to_string()]
+        );
+        assert_eq!(
+            asset_refs(r#"<video poster="./thumb.jpg"></video>"#),
+            vec!["./thumb.jpg".to_string()]
+        );
+    }
+
+    #[test]
+    fn skips_dynamic_alias_root_remote_and_query_asset_refs() {
+        // Dynamic bindings (Vue `:src`, `v-bind:src`, Svelte `bind:src` / `src={}`).
+        assert!(asset_refs(r#"<img :src="logo" />"#).is_empty());
+        assert!(asset_refs(r#"<img v-bind:src="logo" />"#).is_empty());
+        assert!(asset_refs(r#"<img bind:src="logo" />"#).is_empty());
+        assert!(asset_refs(r"<img src={logo} />").is_empty());
+        assert!(asset_refs(r#"<img data-src="./x.png" />"#).is_empty());
+        // Alias-prefixed, root-relative, remote, bare: not plain relative literals.
+        assert!(asset_refs(r#"<img src="@/assets/x.png" />"#).is_empty());
+        assert!(asset_refs(r#"<img src="/logo.png" />"#).is_empty());
+        assert!(asset_refs(r#"<img src="https://cdn/x.png" />"#).is_empty());
+        // Query / hash suffix abstains (the resolver cannot verify them).
+        assert!(asset_refs(r#"<img src="./x.png?inline" />"#).is_empty());
+        // Interpolated value abstains.
+        assert!(asset_refs(r#"<img src="{{ logo }}" />"#).is_empty());
+    }
+
+    #[test]
+    fn skips_custom_component_src_prop() {
+        // A custom component's `src` PROP must never be read as an asset edge.
+        assert!(asset_refs(r#"<MyImage src="./x.png" />"#).is_empty());
+        assert!(asset_refs(r#"<AppIcon src="../icons/y.svg" />"#).is_empty());
+    }
+
+    #[test]
+    fn skips_asset_refs_inside_script_style_and_comments() {
+        // Masked regions must not contribute asset refs.
+        assert!(asset_refs(r#"<script>const x = "<img src='./a.png'>"</script>"#).is_empty());
+        assert!(asset_refs(r#"<style>/* <img src="./b.png"> */ .x{}</style>"#).is_empty());
+        assert!(asset_refs(r#"<!-- <img src="./c.png" /> -->"#).is_empty());
+    }
+
+    #[test]
+    fn parse_sfc_emits_template_asset_as_side_effect_import() {
+        let info = parse_sfc_to_module(
+            FileId(0),
+            Path::new("Hero.vue"),
+            r#"<template><img src="./hero.png" /></template><script>let x=1</script>"#,
+            0,
+            false,
+        );
+        assert!(
+            info.imports.iter().any(|i| i.source == "./hero.png"
+                && matches!(i.imported_name(), ImportedName::SideEffect)
+                && i.style == StyleImport::None),
+            "template <img src> should seed a SideEffect import: {:?}",
+            info.imports
+        );
+    }
+
+    // -- Svelte 5 `$props()` rune harvest (W1.1 piece 2) -----------------------
+
+    fn svelte_props(source: &str) -> Vec<crate::ModuleInfo> {
+        vec![parse_sfc_to_module(
+            FileId(0),
+            Path::new("Component.svelte"),
+            source,
+            0,
+            false,
+        )]
+    }
+
+    fn prop_names(info: &crate::ModuleInfo) -> Vec<String> {
+        let mut names: Vec<String> = info
+            .component_props()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn svelte_shorthand_props_harvested() {
+        // AC-3: `let { a, b } = $props()` harvests `a`, `b` with `local == name`.
+        let info = &svelte_props(r"<script>let { a, b } = $props();</script>")[0];
+        assert_eq!(prop_names(info), vec!["a", "b"]);
+        for prop in info.component_props() {
+            assert_eq!(prop.local, prop.name);
+        }
+    }
+
+    #[test]
+    fn svelte_renamed_prop_tracks_local_and_script_use() {
+        // AC-4: `let { a: alias } = $props()` harvests `a` with `local == "alias"`,
+        // and a reference to `alias` sets `used_in_script` for prop `a`.
+        let info =
+            &svelte_props(r"<script>let { a: alias } = $props(); console.log(alias);</script>")[0];
+        assert_eq!(prop_names(info), vec!["a"]);
+        let prop = &info.component_props()[0];
+        assert_eq!(prop.local, "alias");
+        assert!(
+            prop.used_in_script,
+            "alias is referenced, so a is used in script"
+        );
+    }
+
+    #[test]
+    fn svelte_unreferenced_prop_is_unused_in_script() {
+        let info = &svelte_props(r"<script>let { a } = $props();</script>")[0];
+        assert_eq!(prop_names(info), vec!["a"]);
+        assert!(!info.component_props()[0].used_in_script);
+    }
+
+    #[test]
+    fn svelte_default_prop_peeled() {
+        // AC-5: `let { a = 1 } = $props()` harvests `a` (default peeled).
+        let info = &svelte_props(r"<script>let { a = 1 } = $props();</script>")[0];
+        assert_eq!(prop_names(info), vec!["a"]);
+    }
+
+    #[test]
+    fn svelte_bindable_default_peeled() {
+        // The bindable form `let { a = $bindable() } = $props()`: `a` is still a
+        // declared prop (the default value is irrelevant to the local name).
+        let info = &svelte_props(r"<script>let { a = $bindable() } = $props();</script>")[0];
+        assert_eq!(prop_names(info), vec!["a"]);
+    }
+
+    #[test]
+    fn svelte_rest_element_sets_fallthrough_abstain() {
+        // AC-6: `let { a, ...rest } = $props()` sets has_props_attrs_fallthrough.
+        let info = &svelte_props(r"<script>let { a, ...rest } = $props();</script>")[0];
+        assert!(info.has_props_attrs_fallthrough());
+    }
+
+    #[test]
+    fn svelte_bare_identifier_binding_sets_unharvestable_abstain() {
+        // AC-7: `let p = $props()` (no destructure) sets has_unharvestable_props.
+        let info = &svelte_props(r"<script>let p = $props(); console.log(p.x);</script>")[0];
+        assert!(info.has_unharvestable_props());
+        assert!(info.component_props().is_empty());
+    }
+
+    #[test]
+    fn svelte_nested_destructure_sets_unharvestable_abstain() {
+        // A nested destructure (`{ a: { x } }`) cannot be flattened. Abstain.
+        let info = &svelte_props(r"<script>let { a: { x } } = $props();</script>")[0];
+        assert!(info.has_unharvestable_props());
+    }
+
+    #[test]
+    fn svelte_prop_used_only_in_markup_credited_as_template_root() {
+        // AC-8: a prop used only in markup (`{a}`) is credited via
+        // `apply_template_usage`, so `used_in_template` is set (parity with Vue).
+        let info = &svelte_props(r"<script>let { a } = $props();</script><p>{a}</p>")[0];
+        assert_eq!(prop_names(info), vec!["a"]);
+        assert!(
+            info.component_props()[0].used_in_template,
+            "a is used in markup, so used_in_template should be true"
+        );
+    }
+
+    #[test]
+    fn svelte_module_script_props_not_harvested() {
+        // `$props()` is instance-only; a module-context script must not harvest.
+        let info = &svelte_props(
+            r"<script module>let { a } = $props();</script><script>let { b } = $props();</script>",
+        )[0];
+        // Only the instance script's `b` is harvested.
+        assert_eq!(prop_names(info), vec!["b"]);
+    }
+
+    // -- Svelte custom-event dispatch harvest (unused-svelte-event) ------------
+
+    fn dispatched_names(info: &crate::ModuleInfo) -> Vec<String> {
+        let mut names: Vec<String> = info
+            .svelte_dispatched_events()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn svelte_dispatch_literal_event_is_harvested() {
+        let info = &svelte_props(
+            r"<script>import { createEventDispatcher } from 'svelte';
+              const dispatch = createEventDispatcher();
+              function save() { dispatch('save'); }</script>",
+        )[0];
+        assert_eq!(dispatched_names(info), vec!["save"]);
+        assert!(!info.has_dynamic_dispatch());
+    }
+
+    #[test]
+    fn svelte_dispatch_without_svelte_import_is_ignored() {
+        // A local `createEventDispatcher` not imported from `svelte` is not a
+        // dispatcher; the `dispatch('save')` call records nothing.
+        let info = &svelte_props(
+            r"<script>function createEventDispatcher() { return () => {}; }
+              const dispatch = createEventDispatcher();
+              dispatch('save');</script>",
+        )[0];
+        assert!(info.svelte_dispatched_events().is_empty());
+    }
+
+    #[test]
+    fn svelte_dynamic_dispatch_sets_abstain() {
+        let info = &svelte_props(
+            r"<script>import { createEventDispatcher } from 'svelte';
+              const dispatch = createEventDispatcher();
+              function fire(name) { dispatch(name); }</script>",
+        )[0];
+        assert!(
+            info.has_dynamic_dispatch(),
+            "a non-literal dispatch arg must set the abstain flag"
+        );
+    }
+
+    #[test]
+    fn svelte_dispatch_whole_value_use_sets_abstain() {
+        let info = &svelte_props(
+            r"<script>import { createEventDispatcher } from 'svelte';
+              const dispatch = createEventDispatcher();
+              forward(dispatch);</script>",
+        )[0];
+        assert!(
+            info.has_dynamic_dispatch(),
+            "passing the dispatch binding as a whole value must set the abstain flag"
+        );
+    }
+
+    #[test]
+    fn svelte_listened_event_on_component_is_harvested() {
+        let info =
+            &svelte_props(r"<script>import Child from './Child.svelte';</script><Child on:save />")
+                [0];
+        assert!(info.svelte_listened_events().contains(&"save".to_string()));
+    }
+}

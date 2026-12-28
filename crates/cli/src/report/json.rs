@@ -1,0 +1,2658 @@
+use super::emit_report_json;
+use crate::report::grouping::{OwnershipResolver, ResultGroup};
+use crate::{exit_codes::exit_invalid_input, report::sink::outln};
+use fallow_config::WorkspaceDiagnostic;
+use fallow_engine::duplication::EngineCloneMetadata;
+use fallow_output::duplication_output::DuplicationGrouping;
+use fallow_output::json_output::{
+    CheckJsonExtraOutputs, CheckJsonOutputInput, CheckJsonPayloadInput,
+    GroupedCheckJsonOutputInput, serialize_grouped_check_json_for_mode,
+};
+#[cfg(test)]
+use fallow_output::strip_root_prefix;
+use fallow_output::{GroupByMode, runtime_output::health_report_render_model};
+use fallow_types::duplication::DuplicationReport;
+use fallow_types::envelope::{BaselineCategoryDelta, BaselineDeltas, BaselineMatch};
+#[cfg(test)]
+use fallow_types::envelope::{ElapsedMs, SchemaVersion, ToolVersion};
+use fallow_types::results::AnalysisResults;
+use std::{path::Path, process::ExitCode, time::Duration};
+
+pub(super) struct PrintJsonInput<'a> {
+    pub(super) package_baselines: &'a [fallow_output::PackageBaselineStatus],
+    pub(super) results: &'a AnalysisResults,
+    pub(super) root: &'a Path,
+    pub(super) elapsed: Duration,
+    pub(super) explain: bool,
+    pub(super) type_aware: Option<&'a fallow_types::envelope::TypeAwareMeta>,
+    pub(super) regression: Option<&'a crate::regression::RegressionOutcome>,
+    pub(super) baseline_matched: Option<(usize, usize)>,
+    pub(super) config_fixable: bool,
+    pub(super) production: bool,
+    pub(super) baseline_staleness: Option<fallow_output::BaselineStaleness>,
+    pub(super) finding_id_query: Option<fallow_output::FindingIdQuery>,
+    pub(super) gate_outcomes: Option<fallow_output::GateOutcomes>,
+    pub(super) workspace_diagnostics: &'a [WorkspaceDiagnostic],
+    pub(super) json_style: crate::json_style::JsonStyle,
+    /// The command that ran: sets the root `kind`, `schema_version`,
+    /// `_meta` and the command that `next_steps` names.
+    pub(super) envelope: fallow_output::CheckEnvelope,
+}
+
+fn with_check_doc<T>(
+    input: &PrintJsonInput<'_>,
+    f: impl FnOnce(CheckJsonOutputInput<'_>) -> T,
+) -> T {
+    let run_id = crate::output_runtime::telemetry_analysis_run_id();
+    let extras = CheckJsonExtraOutputs {
+        production: input.production,
+        package_baselines: input.package_baselines.to_vec(),
+        finding_id_query: input.finding_id_query.clone(),
+        ..check_json_extras_with_verdicts(
+            input.regression,
+            None,
+            input.baseline_matched,
+            input.baseline_staleness,
+            input.gate_outcomes.clone(),
+            crate::requests::request_outcomes(),
+        )
+    };
+    f(CheckJsonOutputInput {
+        envelope: input.envelope,
+        results: input.results,
+        root: input.root,
+        elapsed: input.elapsed,
+        config_fixable: input.config_fixable,
+        meta: check_output_meta(input.explain, input.type_aware, input.envelope),
+        extras,
+        workspace_diagnostics: input.workspace_diagnostics.to_vec(),
+        next_steps: check_steps(input.results, input.root, input.envelope),
+        telemetry_analysis_run_id: run_id.as_deref(),
+    })
+}
+
+pub(super) fn print_json(input: &PrintJsonInput<'_>) -> ExitCode {
+    if let Err(e) = with_check_doc(input, |doc| {
+        crate::report::sink::write_streamed_line(|w| input.json_style.write_check(w, doc))
+    }) {
+        eprintln!("Error: failed to serialize results: {e}");
+        return exit_invalid_input();
+    }
+    ExitCode::SUCCESS
+}
+
+pub(super) fn render_json(input: &PrintJsonInput<'_>) -> Result<String, serde_json::Error> {
+    with_check_doc(input, |doc| input.json_style.serialize_check(doc))
+}
+
+#[must_use]
+pub(super) struct PrintGroupedJsonInput<'a> {
+    pub(super) package_baselines: &'a [fallow_output::PackageBaselineStatus],
+    pub(super) groups: &'a [ResultGroup],
+    pub(super) original: &'a AnalysisResults,
+    pub(super) root: &'a Path,
+    pub(super) elapsed: Duration,
+    pub(super) explain: bool,
+    pub(super) type_aware: Option<&'a fallow_types::envelope::TypeAwareMeta>,
+    pub(super) resolver: &'a OwnershipResolver,
+    pub(super) config_fixable: bool,
+    pub(super) production: bool,
+    pub(super) baseline_staleness: Option<fallow_output::BaselineStaleness>,
+    pub(super) finding_id_query: Option<fallow_output::FindingIdQuery>,
+    pub(super) gate_outcomes: Option<fallow_output::GateOutcomes>,
+    pub(super) workspace_diagnostics: &'a [WorkspaceDiagnostic],
+    pub(super) json_style: crate::json_style::JsonStyle,
+    /// The command that ran: sets the root `kind`, `schema_version`,
+    /// `_meta` and the command that `next_steps` names.
+    pub(super) envelope: fallow_output::CheckEnvelope,
+}
+
+pub(super) fn print_grouped_json(input: &PrintGroupedJsonInput<'_>) -> ExitCode {
+    let output = match serialize_grouped_check_json_for_mode(
+        GroupedCheckJsonOutputInput {
+            envelope: input.envelope,
+            package_baselines: input.package_baselines.to_vec(),
+            gate_outcomes: input.gate_outcomes.clone(),
+            request_outcomes: crate::requests::request_outcomes(),
+            finding_id_query: input.finding_id_query.clone(),
+            groups: input.groups,
+            original: input.original,
+            root: input.root,
+            elapsed: input.elapsed,
+            grouped_by: group_by_mode_from_label(input.resolver.mode_label()),
+            config_fixable: input.config_fixable,
+            baseline_staleness: input.baseline_staleness,
+            meta: check_output_meta(input.explain, input.type_aware, input.envelope),
+            workspace_diagnostics: input.workspace_diagnostics.to_vec(),
+            next_steps: check_steps(input.original, input.root, input.envelope),
+            telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id()
+                .as_deref(),
+        },
+        input.production,
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("Error: failed to serialize grouped results: {e}");
+            return exit_invalid_input();
+        }
+    };
+
+    emit_report_json(output, "JSON", input.json_style)
+}
+
+fn check_output_meta(
+    explain: bool,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    envelope: fallow_output::CheckEnvelope,
+) -> Option<fallow_types::envelope::Meta> {
+    if !explain && type_aware.is_none() {
+        return None;
+    }
+
+    let mut meta = if explain {
+        match envelope {
+            fallow_output::CheckEnvelope::DeadCode => fallow_output::check_meta(),
+            fallow_output::CheckEnvelope::Architecture => fallow_output::architecture_meta(),
+        }
+    } else {
+        fallow_types::envelope::Meta::default()
+    };
+    if explain && type_aware.is_some() {
+        add_type_aware_explanations(&mut meta);
+    }
+    meta.type_aware = type_aware.cloned();
+    Some(meta)
+}
+
+use fallow_output::add_type_aware_explanations;
+
+#[cfg(test)]
+fn api_check_json_document(
+    results: &AnalysisResults,
+    root: &Path,
+    elapsed: Duration,
+) -> Result<serde_json::Value, serde_json::Error> {
+    api_check_json_document_with_config_fixable_meta_and_extras(
+        results,
+        root,
+        elapsed,
+        crate::fix::is_config_fixable(root, None),
+        None,
+        CheckJsonExtraOutputs::default(),
+        &[],
+        fallow_output::CheckEnvelope::DeadCode,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "check output keeps envelope metadata and run-owned diagnostics explicit"
+)]
+pub(super) fn api_check_json_document_with_config_fixable_meta_and_extras(
+    results: &AnalysisResults,
+    root: &Path,
+    elapsed: Duration,
+    config_fixable: bool,
+    meta: Option<fallow_types::envelope::Meta>,
+    extras: CheckJsonExtraOutputs,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    envelope: fallow_output::CheckEnvelope,
+) -> Result<serde_json::Value, serde_json::Error> {
+    fallow_output::json_output::check_render_model(CheckJsonOutputInput {
+        envelope,
+        results,
+        root,
+        elapsed,
+        config_fixable,
+        meta,
+        extras,
+        workspace_diagnostics: workspace_diagnostics.to_vec(),
+        next_steps: check_steps(results, root, envelope),
+        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
+    })
+}
+
+fn check_steps(
+    results: &AnalysisResults,
+    root: &Path,
+    envelope: fallow_output::CheckEnvelope,
+) -> Vec<fallow_types::output::NextStep> {
+    use crate::report::suggestions::{
+        build_check_next_steps, due_impact_digest, setup_pointer_applicable,
+    };
+    build_check_next_steps(
+        results,
+        root,
+        setup_pointer_applicable(root),
+        due_impact_digest(root),
+        envelope.command(),
+    )
+}
+
+/// Build the `CheckOutput` body the audit family embeds as its `dead_code`
+/// section.
+///
+/// `analysis_diagnostics` is the dead-code analysis's own by-value diagnostic
+/// list. Rendering must not import process history from another analysis run.
+pub fn api_check_json_payload_with_config_fixable(
+    results: &AnalysisResults,
+    root: &Path,
+    elapsed: Duration,
+    config_fixable: bool,
+    analysis_diagnostics: &[WorkspaceDiagnostic],
+    extras: CheckJsonExtraOutputs,
+) -> Result<serde_json::Value, serde_json::Error> {
+    fallow_output::json_output::serialize_check_json_payload(CheckJsonPayloadInput {
+        results,
+        root,
+        elapsed,
+        config_fixable,
+        extras,
+        workspace_diagnostics: analysis_diagnostics.to_vec(),
+    })
+}
+
+/// The baseline and regression sections for a dead-code SECTION of a larger
+/// envelope, which publishes neither the run's gates nor its requests.
+///
+/// The combined envelope carries both at its root and nowhere else, the same
+/// rule `workspace_diagnostics` follows there (issue #2366): a run that skips
+/// the dead-code section must still report what it was asked to do.
+pub fn check_json_extras(
+    regression: Option<&crate::regression::RegressionOutcome>,
+    baseline_deltas: Option<BaselineDeltas>,
+    baseline_matched: Option<(usize, usize)>,
+    baseline_staleness: Option<fallow_output::BaselineStaleness>,
+) -> CheckJsonExtraOutputs {
+    check_json_extras_with_verdicts(
+        regression,
+        baseline_deltas,
+        baseline_matched,
+        baseline_staleness,
+        None,
+        None,
+    )
+}
+
+/// [`check_json_extras`] plus the run's gate outcomes and request outcomes,
+/// for the standalone envelope that owns both. Kept separate so the section
+/// callers do not each have to pass `None` twice.
+pub fn check_json_extras_with_verdicts(
+    regression: Option<&crate::regression::RegressionOutcome>,
+    baseline_deltas: Option<BaselineDeltas>,
+    baseline_matched: Option<(usize, usize)>,
+    baseline_staleness: Option<fallow_output::BaselineStaleness>,
+    gate_outcomes: Option<fallow_output::GateOutcomes>,
+    request_outcomes: Option<fallow_output::RequestOutcomes>,
+) -> CheckJsonExtraOutputs {
+    CheckJsonExtraOutputs {
+        gate_outcomes,
+        request_outcomes,
+        regression: regression.map(regression_output),
+        baseline_deltas,
+        baseline: baseline_matched.map(|(entries, matched)| BaselineMatch { entries, matched }),
+        baseline_staleness,
+        ..CheckJsonExtraOutputs::default()
+    }
+}
+
+pub use fallow_engine::programmatic::gates::regression_output;
+
+pub fn build_baseline_deltas_output<'a>(
+    total_delta: i64,
+    per_category: impl Iterator<Item = (&'a str, usize, usize, i64)>,
+) -> BaselineDeltas {
+    BaselineDeltas {
+        total_delta,
+        per_category: per_category
+            .map(|(category, current, baseline, delta)| {
+                (
+                    category.to_string(),
+                    BaselineCategoryDelta {
+                        current,
+                        baseline,
+                        delta,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "health output keeps render options, diagnostics and gate verdicts explicit"
+)]
+pub(super) fn api_health_json_document(
+    report: &fallow_output::HealthReport,
+    root: &Path,
+    elapsed: Duration,
+    explain: bool,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    gate_outcomes: Option<fallow_output::GateOutcomes>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let loaded_baseline = crate::report::suggestions::loaded_health_baseline();
+    health_report_render_model(fallow_output::runtime_output::HealthJsonReportInput {
+        gate_outcomes,
+        request_outcomes: crate::requests::request_outcomes(),
+        report: report.clone(),
+        root,
+        elapsed,
+        explain,
+        type_aware: type_aware.cloned(),
+        grouped_by: None,
+        groups: None,
+        group_filter: None,
+        workspace_diagnostics: workspace_diagnostics.to_vec(),
+        next_steps: fallow_output::build_health_next_steps(
+            crate::report::suggestions::health_next_steps_input(
+                report,
+                root,
+                crate::report::suggestions::setup_pointer_applicable(root),
+                crate::report::suggestions::due_impact_digest(root),
+                loaded_baseline.as_ref(),
+            ),
+        ),
+        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped health output keeps render options and run-owned diagnostics explicit"
+)]
+pub(super) fn api_grouped_health_json_document(
+    report: &fallow_output::HealthReport,
+    grouping: &fallow_output::HealthGrouping,
+    root: &Path,
+    elapsed: Duration,
+    explain: bool,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    gate_outcomes: Option<fallow_output::GateOutcomes>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let loaded_baseline = crate::report::suggestions::loaded_health_baseline();
+    health_report_render_model(fallow_output::runtime_output::HealthJsonReportInput {
+        gate_outcomes,
+        request_outcomes: crate::requests::request_outcomes(),
+        report: report.clone(),
+        root,
+        elapsed,
+        explain,
+        type_aware: type_aware.cloned(),
+        grouped_by: Some(group_by_mode_from_label(grouping.mode)),
+        groups: Some(grouping.groups.clone()),
+        group_filter: grouping.filter.clone(),
+        workspace_diagnostics: workspace_diagnostics.to_vec(),
+        next_steps: fallow_output::build_health_next_steps(
+            crate::report::suggestions::health_next_steps_input(
+                report,
+                root,
+                crate::report::suggestions::setup_pointer_applicable(root),
+                crate::report::suggestions::due_impact_digest(root),
+                loaded_baseline.as_ref(),
+            ),
+        ),
+        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "health output keeps render options and run-owned diagnostics explicit"
+)]
+pub(super) fn print_health_json(
+    report: &fallow_output::HealthReport,
+    root: &Path,
+    elapsed: Duration,
+    explain: bool,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    json_style: crate::json_style::JsonStyle,
+    gate_outcomes: Option<fallow_output::GateOutcomes>,
+) -> ExitCode {
+    match api_health_json_document(
+        report,
+        root,
+        elapsed,
+        explain,
+        type_aware,
+        workspace_diagnostics,
+        gate_outcomes,
+    ) {
+        Ok(output) => emit_report_json(output, "JSON", json_style),
+        Err(e) => {
+            eprintln!("Error: failed to serialize health report: {e}");
+            exit_invalid_input()
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped health output keeps render options and semantic provenance explicit"
+)]
+pub(super) fn print_grouped_health_json(
+    report: &fallow_output::HealthReport,
+    grouping: &fallow_output::HealthGrouping,
+    root: &Path,
+    elapsed: Duration,
+    explain: bool,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    json_style: crate::json_style::JsonStyle,
+    gate_outcomes: Option<fallow_output::GateOutcomes>,
+) -> ExitCode {
+    match api_grouped_health_json_document(
+        report,
+        grouping,
+        root,
+        elapsed,
+        explain,
+        type_aware,
+        workspace_diagnostics,
+        gate_outcomes,
+    ) {
+        Ok(output) => emit_report_json(output, "JSON", json_style),
+        Err(e) => {
+            eprintln!("Error: failed to serialize grouped health report: {e}");
+            exit_invalid_input()
+        }
+    }
+}
+
+pub(super) use super::duplication_json::{
+    DuplicationJsonRender, api_duplication_json_document, api_grouped_duplication_json_document,
+    print_duplication_json,
+};
+
+fn group_by_mode_from_label(label: &str) -> GroupByMode {
+    match label {
+        "directory" => GroupByMode::Directory,
+        "package" => GroupByMode::Package,
+        "section" => GroupByMode::Section,
+        _ => GroupByMode::Owner,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped duplication output keeps render options and run-owned diagnostics explicit"
+)]
+pub(super) fn print_grouped_duplication_json(
+    report: &DuplicationReport,
+    grouping: &DuplicationGrouping<EngineCloneMetadata>,
+    root: &Path,
+    elapsed: Duration,
+    render: &DuplicationJsonRender<'_>,
+    workspace_diagnostics: &[WorkspaceDiagnostic],
+    json_style: crate::json_style::JsonStyle,
+) -> ExitCode {
+    match api_grouped_duplication_json_document(
+        report,
+        grouping,
+        root,
+        elapsed,
+        render,
+        workspace_diagnostics,
+    ) {
+        Ok(output) => emit_report_json(output, "JSON", json_style),
+        Err(e) => {
+            eprintln!("Error: failed to serialize grouped duplication report: {e}");
+            exit_invalid_input()
+        }
+    }
+}
+
+pub(super) fn print_trace_json<T: serde::Serialize>(
+    value: &T,
+    json_style: crate::json_style::JsonStyle,
+) {
+    let value = match fallow_output::serialize_trace_json_output(
+        value,
+        crate::output_runtime::telemetry_analysis_run_id().as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("Error: failed to build trace output: {e}");
+            #[expect(
+                clippy::exit,
+                reason = "fatal serialization error requires immediate exit"
+            )]
+            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
+        }
+    };
+    match json_style.serialize_report(value) {
+        Ok(json) => outln!("{json}"),
+        Err(e) => {
+            eprintln!("Error: failed to serialize trace output: {e}");
+            #[expect(
+                clippy::exit,
+                reason = "fatal serialization error requires immediate exit"
+            )]
+            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::test_helpers::sample_results;
+    use fallow_output::{
+        RuntimeCoverageAction, RuntimeCoverageConfidence, RuntimeCoverageDataSource,
+        RuntimeCoverageEvidence, RuntimeCoverageFinding, RuntimeCoverageHotPath,
+        RuntimeCoverageMessage, RuntimeCoverageReport, RuntimeCoverageReportVerdict,
+        RuntimeCoverageSchemaVersion, RuntimeCoverageSummary, RuntimeCoverageVerdict,
+        RuntimeCoverageWatermark,
+    };
+    use fallow_types::extract::MemberKind;
+    use fallow_types::output_dead_code::*;
+    use fallow_types::results::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn regression_output_serializes_each_outcome() {
+        use crate::regression::{RegressionOutcome, Tolerance};
+
+        let cases = [
+            (
+                RegressionOutcome::Pass {
+                    baseline_total: 10,
+                    current_total: 10,
+                },
+                serde_json::json!({
+                    "status": "pass",
+                    "baseline_total": 10,
+                    "current_total": 10,
+                    "delta": 0,
+                    "exceeded": false,
+                }),
+            ),
+            (
+                RegressionOutcome::Pass {
+                    baseline_total: 10,
+                    current_total: 5,
+                },
+                serde_json::json!({
+                    "status": "pass",
+                    "baseline_total": 10,
+                    "current_total": 5,
+                    "delta": -5,
+                    "exceeded": false,
+                }),
+            ),
+            (
+                RegressionOutcome::Exceeded {
+                    baseline_total: 10,
+                    current_total: 15,
+                    tolerance: Tolerance::Percentage(2.0),
+                    type_deltas: vec![("unused_files", 5)],
+                },
+                serde_json::json!({
+                    "status": "exceeded",
+                    "baseline_total": 10,
+                    "current_total": 15,
+                    "delta": 5,
+                    "tolerance": 2.0,
+                    "tolerance_kind": "percentage",
+                    "exceeded": true,
+                }),
+            ),
+            (
+                RegressionOutcome::Exceeded {
+                    baseline_total: 10,
+                    current_total: 13,
+                    tolerance: Tolerance::Absolute(2),
+                    type_deltas: Vec::new(),
+                },
+                serde_json::json!({
+                    "status": "exceeded",
+                    "baseline_total": 10,
+                    "current_total": 13,
+                    "delta": 3,
+                    "tolerance": 2.0,
+                    "tolerance_kind": "absolute",
+                    "exceeded": true,
+                }),
+            ),
+            (
+                RegressionOutcome::Skipped {
+                    reason: "test reason",
+                },
+                serde_json::json!({
+                    "status": "skipped",
+                    "exceeded": false,
+                    "reason": "test reason",
+                }),
+            ),
+        ];
+
+        for (outcome, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(regression_output(&outcome)).expect("regression serializes"),
+                expected,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_baseline_deltas_output_matches_legacy_json_shape() {
+        let typed = build_baseline_deltas_output(
+            2,
+            [("unused_exports", 4_usize, 2_usize, 2_i64)].into_iter(),
+        );
+
+        assert_eq!(
+            serde_json::to_value(typed).expect("baseline deltas serialize"),
+            serde_json::json!({
+                "total_delta": 2,
+                "per_category": {
+                    "unused_exports": {
+                        "current": 4,
+                        "baseline": 2,
+                        "delta": 2
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn json_output_has_metadata_fields() {
+        let root = PathBuf::from("/project");
+        let results = AnalysisResults::default();
+        let elapsed = Duration::from_millis(123);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        assert_eq!(output["kind"], "dead-code");
+        assert_eq!(output["schema_version"], 1);
+        assert!(output["version"].is_string());
+        assert_eq!(output["elapsed_ms"], 123);
+        assert_eq!(output["total_findings"], 0);
+    }
+
+    #[test]
+    fn architecture_document_has_architecture_kind_and_version() {
+        let root = PathBuf::from("/project");
+        let results = AnalysisResults::default();
+        let envelope = fallow_output::CheckEnvelope::Architecture;
+        let output = api_check_json_document_with_config_fixable_meta_and_extras(
+            &results,
+            &root,
+            Duration::from_millis(1),
+            false,
+            check_output_meta(true, None, envelope),
+            CheckJsonExtraOutputs::default(),
+            &[],
+            envelope,
+        )
+        .expect("should serialize");
+
+        assert_eq!(output["kind"], "architecture");
+        assert_eq!(
+            output["schema_version"],
+            fallow_output::ARCHITECTURE_SCHEMA_VERSION
+        );
+        assert_eq!(output["_meta"]["docs"], fallow_output::ARCHITECTURE_DOCS);
+        // Architecture tests cover the rules of a run with findings.
+        assert!(output["_meta"].get("rules").is_none());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test fixture; linear setup/assert, length is not a maintainability concern"
+    )]
+    fn health_json_includes_runtime_coverage_with_relative_paths_and_actions() {
+        let root = PathBuf::from("/project");
+        let report = fallow_output::HealthReport {
+            runtime_coverage: Some(RuntimeCoverageReport {
+                schema_version: RuntimeCoverageSchemaVersion::V1,
+                verdict: RuntimeCoverageReportVerdict::ColdCodeDetected,
+                summary: RuntimeCoverageSummary {
+                    data_source: RuntimeCoverageDataSource::Local,
+                    functions_tracked: Some(3),
+                    functions_hit: 1,
+                    functions_unhit: Some(1),
+                    functions_untracked: 1,
+                    coverage_percent: Some(33.3),
+                    trace_count: 2_847_291,
+                    period_days: 30,
+                    deployments_seen: 14,
+                    capture_quality: Some(fallow_output::RuntimeCoverageCaptureQuality {
+                        window_seconds: 720,
+                        instances_observed: Some(1),
+                        lazy_parse_warning: true,
+                        untracked_ratio_percent: 42.5,
+                    }),
+                    ..Default::default()
+                },
+                findings: vec![RuntimeCoverageFinding {
+                    cloud_context: None,
+                    id: "fallow:prod:deadbeef".to_owned(),
+                    stable_id: None,
+                    path: root.join("src/cold.ts"),
+                    function: "coldPath".to_owned(),
+                    line: 12,
+                    verdict: RuntimeCoverageVerdict::ReviewRequired,
+                    invocations: Some(0),
+                    confidence: RuntimeCoverageConfidence::Medium,
+                    evidence: RuntimeCoverageEvidence {
+                        static_status: "used".to_owned(),
+                        test_coverage: "not_covered".to_owned(),
+                        test_only_reference: None,
+                        v8_tracking: "tracked".to_owned(),
+                        untracked_reason: None,
+                        observation_days: 30,
+                        deployments_observed: 14,
+                    },
+                    actions: vec![RuntimeCoverageAction {
+                        kind: "review-deletion".to_owned(),
+                        description: "Tracked in runtime coverage with zero invocations."
+                            .to_owned(),
+                        auto_fixable: false,
+                    }],
+                    source_hash: None,
+                    discriminators: None,
+                }],
+                hot_paths: vec![RuntimeCoverageHotPath {
+                    cloud_context: None,
+                    id: "fallow:hot:cafebabe".to_owned(),
+                    legacy_id: None,
+                    stable_id: None,
+                    path: root.join("src/hot.ts"),
+                    function: "hotPath".to_owned(),
+                    line: 3,
+                    end_line: 9,
+                    invocations: 250,
+                    percentile: 99,
+                    actions: vec![],
+                    optimization_target: None,
+                }],
+                watermark: Some(RuntimeCoverageWatermark::LicenseExpiredGrace),
+                warnings: vec![RuntimeCoverageMessage {
+                    code: "partial-merge".to_owned(),
+                    message: "Merged coverage omitted one chunk.".to_owned(),
+                }],
+                actionable: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let envelope: fallow_output::HealthOutput<
+            fallow_output::HealthReport,
+            fallow_output::HealthGroup,
+        > = fallow_output::HealthOutput {
+            gate_outcomes: None,
+            request_outcomes: None,
+            schema_version: SchemaVersion(fallow_output::HEALTH_SCHEMA_VERSION),
+            version: ToolVersion(env!("CARGO_PKG_VERSION").to_string()),
+            elapsed_ms: ElapsedMs(7),
+            report,
+            grouped_by: None,
+            groups: None,
+            group_filter: None,
+            meta: None,
+            workspace_diagnostics: Vec::new(),
+            next_steps: Vec::new(),
+        };
+        let mut output = serde_json::to_value(&envelope).expect("should serialize health envelope");
+        strip_root_prefix(&mut output, "/project/");
+
+        assert_eq!(output["runtime_coverage"]["verdict"], "cold-code-detected");
+        assert_eq!(
+            output["runtime_coverage"]["schema_version"],
+            serde_json::Value::String("1".to_owned())
+        );
+        assert_eq!(
+            output["runtime_coverage"]["summary"]["functions_tracked"],
+            serde_json::Value::from(3)
+        );
+        assert_eq!(
+            output["runtime_coverage"]["summary"]["coverage_percent"],
+            serde_json::Value::from(33.3)
+        );
+        let finding = &output["runtime_coverage"]["findings"][0];
+        assert_eq!(finding["path"], "src/cold.ts");
+        assert_eq!(finding["verdict"], "review_required");
+        assert_eq!(finding["id"], "fallow:prod:deadbeef");
+        assert_eq!(finding["actions"][0]["type"], "review-deletion");
+        let hot_path = &output["runtime_coverage"]["hot_paths"][0];
+        assert_eq!(hot_path["path"], "src/hot.ts");
+        assert_eq!(hot_path["function"], "hotPath");
+        assert_eq!(hot_path["percentile"], 99);
+        assert_eq!(
+            output["runtime_coverage"]["watermark"],
+            serde_json::Value::String("license-expired-grace".to_owned())
+        );
+        assert_eq!(
+            output["runtime_coverage"]["warnings"][0]["code"],
+            serde_json::Value::String("partial-merge".to_owned())
+        );
+    }
+
+    #[test]
+    fn grouped_health_json_uses_api_contract_for_group_paths() {
+        let root = PathBuf::from("/project");
+        let grouping = fallow_output::HealthGrouping {
+            mode: "package",
+            groups: vec![fallow_output::HealthGroup {
+                key: "app".to_string(),
+                owners: None,
+                files_analyzed: 1,
+                functions_above_threshold: 0,
+                severity_critical_count: 0,
+                severity_high_count: 0,
+                severity_moderate_count: 0,
+                hotspot_count: 0,
+                coverage_source_consistency: None,
+                vital_signs: None,
+                health_score: None,
+                large_functions: vec![fallow_output::LargeFunctionEntry {
+                    path: root.join("src/large.ts"),
+                    name: "large".to_string(),
+                    line: 12,
+                    line_count: 80,
+                }],
+                ..Default::default()
+            }],
+            filter: None,
+            unmatched_filters: Vec::new(),
+        };
+
+        let output = api_grouped_health_json_document(
+            &fallow_output::HealthReport::default(),
+            &grouping,
+            &root,
+            Duration::ZERO,
+            false,
+            None,
+            &[],
+            None,
+        )
+        .expect("grouped health JSON should serialize");
+
+        assert_eq!(output["kind"], "health");
+        assert_eq!(output["grouped_by"], "package");
+        assert_eq!(
+            output["groups"][0]["large_functions"][0]["path"],
+            "src/large.ts"
+        );
+    }
+
+    #[test]
+    fn json_metadata_fields_appear_first() {
+        let root = PathBuf::from("/project");
+        let results = AnalysisResults::default();
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+        let keys: Vec<&String> = output.as_object().unwrap().keys().collect();
+        assert_eq!(keys[0], "kind");
+        assert_eq!(keys[1], "schema_version");
+        assert_eq!(keys[2], "version");
+        assert_eq!(keys[3], "elapsed_ms");
+        assert_eq!(keys[4], "total_findings");
+    }
+
+    #[test]
+    fn json_total_findings_matches_results() {
+        let root = PathBuf::from("/project");
+        let results = sample_results(&root);
+        let total = results.total_findings();
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        assert_eq!(output["total_findings"], total);
+    }
+
+    #[test]
+    fn json_unused_export_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_exports
+            .push(UnusedExportFinding::with_actions(UnusedExport {
+                path: root.join("src/utils.ts"),
+                export_name: "helperFn".to_string(),
+                is_type_only: false,
+                line: 10,
+                col: 4,
+                span_start: 120,
+                is_re_export: false,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let export = &output["unused_exports"][0];
+        assert_eq!(export["export_name"], "helperFn");
+        assert_eq!(export["line"], 10);
+        assert_eq!(export["col"], 4);
+        assert_eq!(export["is_type_only"], false);
+        assert_eq!(export["span_start"], 120);
+        assert_eq!(export["is_re_export"], false);
+    }
+
+    #[test]
+    fn json_paths_are_relative_to_root() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_files
+            .push(UnusedFileFinding::with_actions(UnusedFile {
+                path: root.join("src/deep/nested/file.ts"),
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let path = output["unused_files"][0]["path"].as_str().unwrap();
+        assert_eq!(path, "src/deep/nested/file.ts");
+        assert!(!path.starts_with("/project"));
+    }
+
+    #[test]
+    fn json_path_outside_root_not_stripped() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_files
+            .push(UnusedFileFinding::with_actions(UnusedFile {
+                path: PathBuf::from("/other/project/src/file.ts"),
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let path = output["unused_files"][0]["path"].as_str().unwrap();
+        assert!(path.contains("/other/project/"));
+    }
+
+    #[test]
+    fn json_unused_type_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_types
+            .push(UnusedTypeFinding::with_actions(UnusedExport {
+                path: root.join("src/types.ts"),
+                export_name: "OldInterface".to_string(),
+                is_type_only: true,
+                line: 20,
+                col: 0,
+                span_start: 300,
+                is_re_export: false,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let typ = &output["unused_types"][0];
+        assert_eq!(typ["export_name"], "OldInterface");
+        assert_eq!(typ["is_type_only"], true);
+        assert_eq!(typ["line"], 20);
+        assert_eq!(typ["path"], "src/types.ts");
+    }
+
+    #[test]
+    fn json_unused_dependency_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_dependencies
+            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
+                package_name: "axios".to_string(),
+                location: DependencyLocation::Dependencies,
+                path: root.join("package.json"),
+                line: 10,
+                used_in_workspaces: Vec::new(),
+                declared_and_imported_in: Vec::new(),
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let dep = &output["unused_dependencies"][0];
+        assert_eq!(dep["package_name"], "axios");
+        assert_eq!(dep["line"], 10);
+        assert!(dep.get("used_in_workspaces").is_none());
+    }
+
+    #[test]
+    fn json_unused_dependency_includes_cross_workspace_context() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_dependencies
+            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
+                package_name: "lodash-es".to_string(),
+                location: DependencyLocation::Dependencies,
+                path: root.join("packages/shared/package.json"),
+                line: 6,
+                used_in_workspaces: vec![root.join("packages/consumer")],
+                declared_and_imported_in: Vec::new(),
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let dep = &output["unused_dependencies"][0];
+        assert_eq!(
+            dep["used_in_workspaces"],
+            serde_json::json!(["packages/consumer"])
+        );
+    }
+
+    #[test]
+    fn json_unused_enum_member_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_enum_members
+            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
+                path: root.join("src/enums.ts"),
+                parent_name: "Color".to_string(),
+                member_name: "Purple".to_string(),
+                kind: MemberKind::EnumMember,
+                line: 5,
+                col: 2,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let member = &output["unused_enum_members"][0];
+        assert_eq!(member["parent_name"], "Color");
+        assert_eq!(member["member_name"], "Purple");
+        assert_eq!(member["line"], 5);
+        assert_eq!(member["path"], "src/enums.ts");
+    }
+
+    #[test]
+    fn json_unused_class_member_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_class_members
+            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
+                path: root.join("src/api.ts"),
+                parent_name: "ApiClient".to_string(),
+                member_name: "deprecatedFetch".to_string(),
+                kind: MemberKind::ClassMethod,
+                line: 100,
+                col: 4,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let member = &output["unused_class_members"][0];
+        assert_eq!(member["parent_name"], "ApiClient");
+        assert_eq!(member["member_name"], "deprecatedFetch");
+        assert_eq!(member["line"], 100);
+    }
+
+    #[test]
+    fn json_unresolved_import_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unresolved_imports
+            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
+                path: root.join("src/app.ts"),
+                specifier: "@acme/missing-pkg".to_string(),
+                line: 7,
+                col: 0,
+                specifier_col: 0,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let import = &output["unresolved_imports"][0];
+        assert_eq!(import["specifier"], "@acme/missing-pkg");
+        assert_eq!(import["line"], 7);
+        assert_eq!(import["path"], "src/app.ts");
+    }
+
+    #[test]
+    fn json_unlisted_dependency_contains_import_sites() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unlisted_dependencies
+            .push(UnlistedDependencyFinding::with_actions(
+                UnlistedDependency {
+                    package_name: "dotenv".to_string(),
+                    imported_from: vec![
+                        ImportSite {
+                            path: root.join("src/config.ts"),
+                            line: 1,
+                            col: 0,
+                        },
+                        ImportSite {
+                            path: root.join("src/server.ts"),
+                            line: 3,
+                            col: 0,
+                        },
+                    ],
+                },
+            ));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let dep = &output["unlisted_dependencies"][0];
+        assert_eq!(dep["package_name"], "dotenv");
+        let sites = dep["imported_from"].as_array().unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0]["path"], "src/config.ts");
+        assert_eq!(sites[1]["path"], "src/server.ts");
+    }
+
+    #[test]
+    fn json_duplicate_export_contains_locations() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .duplicate_exports
+            .push(DuplicateExportFinding::with_actions(DuplicateExport {
+                export_name: "Button".to_string(),
+                locations: vec![
+                    DuplicateLocation {
+                        path: root.join("src/ui.ts"),
+                        line: 10,
+                        col: 0,
+                    },
+                    DuplicateLocation {
+                        path: root.join("src/components.ts"),
+                        line: 25,
+                        col: 0,
+                    },
+                ],
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let dup = &output["duplicate_exports"][0];
+        assert_eq!(dup["export_name"], "Button");
+        let locs = dup["locations"].as_array().unwrap();
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0]["line"], 10);
+        assert_eq!(locs[1]["line"], 25);
+    }
+
+    #[test]
+    fn duplicate_export_add_to_config_is_auto_fixable_when_config_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".fallowrc.json"), "{}\n").unwrap();
+        let mut results = AnalysisResults::default();
+        results
+            .duplicate_exports
+            .push(DuplicateExportFinding::with_actions(DuplicateExport {
+                export_name: "Button".to_string(),
+                locations: vec![
+                    DuplicateLocation {
+                        path: root.join("src/ui.ts"),
+                        line: 10,
+                        col: 0,
+                    },
+                    DuplicateLocation {
+                        path: root.join("src/components.ts"),
+                        line: 25,
+                        col: 0,
+                    },
+                ],
+            }));
+
+        let output = api_check_json_document(&results, root, Duration::ZERO).unwrap();
+        let actions = output["duplicate_exports"][0]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["type"], "add-to-config");
+        assert_eq!(actions[0]["auto_fixable"], true);
+    }
+
+    #[test]
+    fn duplicate_export_add_to_config_is_auto_fixable_when_create_fallback_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut results = AnalysisResults::default();
+        results
+            .duplicate_exports
+            .push(DuplicateExportFinding::with_actions(DuplicateExport {
+                export_name: "Button".to_string(),
+                locations: vec![
+                    DuplicateLocation {
+                        path: root.join("src/ui.ts"),
+                        line: 10,
+                        col: 0,
+                    },
+                    DuplicateLocation {
+                        path: root.join("src/components.ts"),
+                        line: 25,
+                        col: 0,
+                    },
+                ],
+            }));
+
+        let output = api_check_json_document(&results, root, Duration::ZERO).unwrap();
+        let actions = output["duplicate_exports"][0]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["type"], "add-to-config");
+        assert_eq!(actions[0]["auto_fixable"], true);
+    }
+
+    #[test]
+    fn duplicate_export_add_to_config_is_not_auto_fixable_in_monorepo_subpackage() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(
+            workspace.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\n",
+        )
+        .unwrap();
+        let sub = workspace.join("packages/ui");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut results = AnalysisResults::default();
+        results
+            .duplicate_exports
+            .push(DuplicateExportFinding::with_actions(DuplicateExport {
+                export_name: "Button".to_string(),
+                locations: vec![
+                    DuplicateLocation {
+                        path: sub.join("src/ui.ts"),
+                        line: 10,
+                        col: 0,
+                    },
+                    DuplicateLocation {
+                        path: sub.join("src/components.ts"),
+                        line: 25,
+                        col: 0,
+                    },
+                ],
+            }));
+
+        let output = api_check_json_document(&results, &sub, Duration::ZERO).unwrap();
+        let actions = output["duplicate_exports"][0]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["type"], "add-to-config");
+        assert_eq!(actions[0]["auto_fixable"], false);
+    }
+
+    #[test]
+    fn json_type_only_dependency_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        let dep = TypeOnlyDependency {
+            package_name: "zod".to_string(),
+            path: root.join("package.json"),
+            line: 8,
+            declared_and_imported_in: Vec::new(),
+        };
+        results
+            .type_only_dependencies
+            .push(TypeOnlyDependencyFinding::with_actions(dep));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let dep = &output["type_only_dependencies"][0];
+        assert_eq!(dep["package_name"], "zod");
+        assert_eq!(dep["line"], 8);
+    }
+
+    #[test]
+    fn json_circular_dependency_contains_expected_fields() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .circular_dependencies
+            .push(CircularDependencyFinding::with_actions(
+                CircularDependency {
+                    files: vec![
+                        root.join("src/a.ts"),
+                        root.join("src/b.ts"),
+                        root.join("src/c.ts"),
+                    ],
+                    length: 3,
+                    line: 5,
+                    col: 0,
+                    edges: Vec::new(),
+                    is_cross_package: false,
+                },
+            ));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let cycle = &output["circular_dependencies"][0];
+        assert_eq!(cycle["length"], 3);
+        assert_eq!(cycle["line"], 5);
+        let files = cycle["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+    }
+
+    #[test]
+    fn json_re_export_flagged_correctly() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_exports
+            .push(UnusedExportFinding::with_actions(UnusedExport {
+                path: root.join("src/index.ts"),
+                export_name: "reExported".to_string(),
+                is_type_only: false,
+                line: 1,
+                col: 0,
+                span_start: 0,
+                is_re_export: true,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        assert_eq!(output["unused_exports"][0]["is_re_export"], true);
+    }
+
+    #[test]
+    fn strip_root_prefix_handles_empty_string_after_strip() {
+        let mut value = serde_json::json!("/project/");
+        strip_root_prefix(&mut value, "/project/");
+        assert_eq!(value, "");
+    }
+
+    #[test]
+    fn json_full_sample_no_absolute_paths_in_output() {
+        let root = PathBuf::from("/project");
+        let results = sample_results(&root);
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let json_str = serde_json::to_string(&output).expect("should stringify");
+        assert!(!json_str.contains("/project/src/"));
+        assert!(!json_str.contains("/project/package.json"));
+    }
+
+    #[test]
+    fn type_aware_metadata_is_emitted_without_explain() {
+        let root = PathBuf::from("/project");
+        let results = AnalysisResults::default();
+        let type_aware = fallow_types::envelope::TypeAwareMeta {
+            executed: true,
+            protocol_version: 2,
+            sidecar_version: Some("0.1.0".to_string()),
+            backend: "typescript-go".to_string(),
+            backend_version: Some("7.0.2".to_string()),
+            selected_tsconfigs: vec!["tsconfig.json".to_string()],
+            candidate_count: 2,
+            confirmed_used_count: 1,
+            contract_preserved_count: 0,
+            no_static_references_count: 0,
+            fix_eligible_count: 0,
+            unresolved_count: 1,
+            abstained_count: 0,
+            abstention_reasons: fallow_types::envelope::TypeAwareAbstentionCounts::default(),
+            projects: Vec::new(),
+            warning_count: 1,
+            warnings: vec!["unresolved finding kept".to_owned()],
+            elapsed_ms: 12,
+            phase_timings_ms: fallow_types::envelope::TypeAwarePhaseTimings::default(),
+            ..fallow_types::envelope::TypeAwareMeta::default()
+        };
+        let output = api_check_json_document_with_config_fixable_meta_and_extras(
+            &results,
+            &root,
+            Duration::default(),
+            false,
+            check_output_meta(
+                false,
+                Some(&type_aware),
+                fallow_output::CheckEnvelope::DeadCode,
+            ),
+            CheckJsonExtraOutputs::default(),
+            &[],
+            fallow_output::CheckEnvelope::DeadCode,
+        )
+        .expect("type-aware metadata should serialize");
+
+        assert_eq!(output["_meta"]["type_aware"]["backend"], "typescript-go");
+        assert_eq!(
+            output["_meta"]["type_aware"]["warnings"][0],
+            "unresolved finding kept"
+        );
+        assert!(output["_meta"].get("rules").is_none());
+    }
+
+    #[test]
+    fn type_aware_explain_defines_semantic_metrics() {
+        let type_aware = fallow_types::envelope::TypeAwareMeta::default();
+        let meta = check_output_meta(
+            true,
+            Some(&type_aware),
+            fallow_output::CheckEnvelope::DeadCode,
+        )
+        .expect("metadata");
+
+        assert!(
+            meta.field_definitions
+                .contains_key("type_aware.protocol_version")
+        );
+        assert!(meta.metrics.contains_key("type_aware.protocol_version"));
+        for metric in [
+            "type_aware.candidate_count",
+            "type_aware.elapsed_ms",
+            "type_aware.phase_timings_ms.project_setup",
+            "type_aware.phase_timings_ms.diagnostics",
+            "type_aware.phase_timings_ms.symbol_scan",
+            "type_aware.projects[].candidate_count",
+            "type_aware.projects[].confirmed_used_count",
+            "type_aware.projects[].contract_preserved_count",
+            "type_aware.projects[].no_static_references_count",
+            "type_aware.projects[].fix_eligible_count",
+            "type_aware.projects[].unresolved_count",
+            "type_aware.projects[].abstained_count",
+            "type_aware.projects[].blocking_diagnostic_count",
+            "type_aware.projects[].source_file_count",
+            "type_aware.abstention_reasons.no_project",
+            "type_aware.abstention_reasons.ambiguous_project",
+            "type_aware.abstention_reasons.blocking_diagnostics",
+            "type_aware.abstention_reasons.svelte_virtual_module_exports",
+            "type_aware.abstention_reasons.unknown_symbol",
+            "type_aware.abstention_reasons.unsupported_syntax",
+            "type_aware.abstention_reasons.capacity",
+            "type_aware.abstention_reasons.incomplete_project_coverage",
+            "type_aware.abstention_reasons.framework_contract_provenance",
+            "type_aware.abstention_reasons.evidence_limit",
+            "type_aware.abstention_reasons.dynamic_behavior",
+            "type_aware.abstention_reasons.virtual_dispatch",
+            "type_aware.abstention_reasons.dynamic_member_access",
+            "type_aware.abstention_reasons.decorated_declaration",
+            "type_aware.abstention_reasons.optional_contract",
+            "type_aware.abstention_reasons.accessor_pair",
+            "type_aware.abstention_reasons.overload_set",
+            "type_aware.abstention_reasons.abstract_declaration",
+            "type_aware.abstention_reasons.non_crediting_evidence",
+            "type_aware.abstention_reasons.other",
+        ] {
+            assert!(meta.metrics.contains_key(metric), "missing metric {metric}");
+        }
+        let candidates = meta.metrics["type_aware.candidate_count"]
+            .description
+            .as_deref()
+            .expect("candidate description");
+        assert!(candidates.contains("class members"));
+        assert!(candidates.contains("exports"));
+        assert!(candidates.contains("types"));
+        let confirmed = meta.metrics["type_aware.confirmed_used_count"]
+            .description
+            .as_deref()
+            .expect("confirmed-used description");
+        assert!(confirmed.contains("imports"));
+        assert!(confirmed.contains("re-exports"));
+        assert!(confirmed.contains("property or element access"));
+    }
+
+    #[test]
+    fn focused_semantic_explain_marks_authoritative_fields() {
+        let mut output = serde_json::json!({
+            "kind": "trace",
+            "semantic": {
+                "identity": {"completeness": "complete"},
+                "status": "complete",
+                "references": []
+            },
+            "_meta": {
+                "telemetry": {"analysis_run_id": "run-1"}
+            }
+        });
+
+        fallow_output::attach_semantic_explain_meta(&mut output, true);
+
+        assert_eq!(output["_meta"]["telemetry"]["analysis_run_id"], "run-1");
+        let semantic_definition = output["_meta"]["field_definitions"]["semantic"]
+            .as_str()
+            .expect("semantic field definition");
+        assert!(semantic_definition.contains("trust semantic.identity"));
+        // Issue #2371: the in-band definition is the only guidance an agent
+        // always sees, so it must carry the same lane carve-out as the agent
+        // rules; without it an agent discards a corrected root trace.
+        assert!(
+            semantic_definition.contains("semantic.target.namespace")
+                && semantic_definition.contains("wider"),
+            "the definition scopes the proof to its lane: {semantic_definition}"
+        );
+        assert!(output["_meta"]["metrics"]["semantic.total_reference_count"].is_object());
+    }
+
+    #[test]
+    fn strip_root_prefix_mixed_types() {
+        let mut value = serde_json::json!({
+            "path": "/project/src/file.ts",
+            "line": 42,
+            "flag": true,
+            "nested": {
+                "items": ["/project/a.ts", 99, null, "/project/b.ts"],
+                "deep": { "path": "/project/c.ts" }
+            }
+        });
+        strip_root_prefix(&mut value, "/project/");
+        assert_eq!(value["path"], "src/file.ts");
+        assert_eq!(value["line"], 42);
+        assert_eq!(value["flag"], true);
+        assert_eq!(value["nested"]["items"][0], "a.ts");
+        assert_eq!(value["nested"]["items"][1], 99);
+        assert!(value["nested"]["items"][2].is_null());
+        assert_eq!(value["nested"]["items"][3], "b.ts");
+        assert_eq!(value["nested"]["deep"]["path"], "c.ts");
+    }
+
+    #[test]
+    fn json_check_meta_integrates_correctly() {
+        let root = PathBuf::from("/project");
+        let results = AnalysisResults::default();
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document_with_config_fixable_meta_and_extras(
+            &results,
+            &root,
+            elapsed,
+            false,
+            Some(fallow_output::check_meta()),
+            CheckJsonExtraOutputs::default(),
+            &[],
+            fallow_output::CheckEnvelope::DeadCode,
+        )
+        .expect("should serialize");
+
+        assert!(output["_meta"]["docs"].is_string());
+        assert!(output["_meta"].get("rules").is_none());
+    }
+
+    #[test]
+    fn json_unused_member_kind_serialized() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_enum_members
+            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
+                path: root.join("src/enums.ts"),
+                parent_name: "Color".to_string(),
+                member_name: "Red".to_string(),
+                kind: MemberKind::EnumMember,
+                line: 3,
+                col: 2,
+            }));
+        results
+            .unused_class_members
+            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
+                path: root.join("src/class.ts"),
+                parent_name: "Foo".to_string(),
+                member_name: "bar".to_string(),
+                kind: MemberKind::ClassMethod,
+                line: 10,
+                col: 4,
+            }));
+
+        let elapsed = Duration::from_millis(0);
+        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
+
+        let enum_member = &output["unused_enum_members"][0];
+        assert!(enum_member["kind"].is_string());
+        let class_member = &output["unused_class_members"][0];
+        assert!(class_member["kind"].is_string());
+    }
+
+    #[test]
+    fn json_unused_export_has_actions() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_exports
+            .push(UnusedExportFinding::with_actions(UnusedExport {
+                path: root.join("src/utils.ts"),
+                export_name: "helperFn".to_string(),
+                is_type_only: false,
+                line: 10,
+                col: 4,
+                span_start: 120,
+                is_re_export: false,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let actions = output["unused_exports"][0]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+
+        assert_eq!(actions[0]["type"], "remove-export");
+        assert_eq!(actions[0]["auto_fixable"], true);
+        assert!(actions[0].get("note").is_none());
+
+        assert_eq!(actions[1]["type"], "suppress-line");
+        assert_eq!(
+            actions[1]["comment"],
+            "// fallow-ignore-next-line unused-export"
+        );
+    }
+
+    #[test]
+    fn json_boundary_coverage_action_descriptions_use_relative_paths() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .boundary_coverage_violations
+            .push(BoundaryCoverageViolationFinding::with_actions(
+                BoundaryCoverageViolation {
+                    path: root.join("src/middleware/error.ts"),
+                    line: 1,
+                    col: 0,
+                },
+            ));
+
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+        let action = &output["boundary_coverage_violations"][0]["actions"][1];
+
+        assert_eq!(
+            output["boundary_coverage_violations"][0]["path"],
+            "src/middleware/error.ts"
+        );
+        assert_eq!(action["value"], "src/middleware/error.ts");
+        assert_eq!(
+            action["description"],
+            "Add \"src/middleware/error.ts\" to boundaries.coverage.allowUnmatched in fallow config"
+        );
+    }
+
+    #[test]
+    fn json_same_line_findings_share_multi_kind_suppression_comment() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_exports
+            .push(UnusedExportFinding::with_actions(UnusedExport {
+                path: root.join("src/api.ts"),
+                export_name: "helperFn".to_string(),
+                is_type_only: false,
+                line: 10,
+                col: 4,
+                span_start: 120,
+                is_re_export: false,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        results
+            .unused_types
+            .push(UnusedTypeFinding::with_actions(UnusedExport {
+                path: root.join("src/api.ts"),
+                export_name: "OldType".to_string(),
+                is_type_only: true,
+                line: 10,
+                col: 0,
+                span_start: 60,
+                is_re_export: false,
+                deprecated: false,
+                deprecated_reason: None,
+            }));
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let export_actions = output["unused_exports"][0]["actions"].as_array().unwrap();
+        let type_actions = output["unused_types"][0]["actions"].as_array().unwrap();
+        assert_eq!(
+            export_actions[1]["comment"],
+            "// fallow-ignore-next-line unused-export, unused-type"
+        );
+        assert_eq!(
+            type_actions[1]["comment"],
+            "// fallow-ignore-next-line unused-export, unused-type"
+        );
+    }
+
+    #[test]
+    fn json_unused_file_has_file_suppress_and_note() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_files
+            .push(UnusedFileFinding::with_actions(UnusedFile {
+                path: root.join("src/dead.ts"),
+            }));
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let actions = output["unused_files"][0]["actions"].as_array().unwrap();
+        assert_eq!(actions[0]["type"], "delete-file");
+        assert_eq!(actions[0]["auto_fixable"], false);
+        assert!(actions[0]["note"].is_string());
+        assert_eq!(actions[1]["type"], "suppress-file");
+        assert_eq!(actions[1]["comment"], "// fallow-ignore-file unused-file");
+    }
+
+    #[test]
+    fn json_unused_dependency_has_config_suppress_with_package_name() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_dependencies
+            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
+                package_name: "lodash".to_string(),
+                location: DependencyLocation::Dependencies,
+                path: root.join("package.json"),
+                line: 5,
+                used_in_workspaces: Vec::new(),
+                declared_and_imported_in: Vec::new(),
+            }));
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let actions = output["unused_dependencies"][0]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["type"], "remove-dependency");
+        assert_eq!(actions[0]["auto_fixable"], true);
+
+        assert_eq!(actions[1]["type"], "add-to-config");
+        assert_eq!(actions[1]["config_key"], "ignoreDependencies");
+        assert_eq!(actions[1]["value"], "lodash");
+    }
+
+    #[test]
+    fn json_cross_workspace_dependency_is_not_auto_fixable() {
+        let root = PathBuf::from("/project");
+        let mut results = AnalysisResults::default();
+        results
+            .unused_dependencies
+            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
+                package_name: "lodash-es".to_string(),
+                location: DependencyLocation::Dependencies,
+                path: root.join("packages/shared/package.json"),
+                line: 5,
+                used_in_workspaces: vec![root.join("packages/consumer")],
+                declared_and_imported_in: Vec::new(),
+            }));
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let actions = output["unused_dependencies"][0]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions[0]["type"], "move-dependency");
+        assert_eq!(actions[0]["auto_fixable"], false);
+        assert!(
+            actions[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("will not remove")
+        );
+        assert_eq!(actions[1]["type"], "add-to-config");
+    }
+
+    #[test]
+    fn json_all_rules_have_actions() {
+        let root = PathBuf::from("/project");
+        let results = sample_results(&root);
+        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
+
+        let finding_keys = [
+            "unused_files",
+            "unused_exports",
+            "unused_types",
+            "unused_dependencies",
+            "unused_dev_dependencies",
+            "unused_optional_dependencies",
+            "unused_enum_members",
+            "unused_class_members",
+            "unresolved_imports",
+            "unlisted_dependencies",
+            "duplicate_exports",
+            "type_only_dependencies",
+            "test_only_dependencies",
+            "dev_dependencies_in_production",
+            "circular_dependencies",
+        ];
+
+        for key in &finding_keys {
+            let arr = output[key].as_array().unwrap();
+            if !arr.is_empty() {
+                let actions = arr[0]["actions"].as_array();
+                assert!(
+                    actions.is_some() && !actions.unwrap().is_empty(),
+                    "missing actions for {key}"
+                );
+            }
+        }
+    }
+
+    /// Test helper: deserialize a JSON finding shape into a typed
+    /// [`ComplexityViolation`], run [`HealthFinding::with_actions`] with
+    /// the supplied thresholds, and return the resulting `actions` array
+    /// as `serde_json::Value` so existing JSON-shape assertions keep
+    /// working after PR B2 of #384 moved finding action selection from
+    /// the JSON post-pass into the typed wrapper.
+    fn build_actions_for_finding_json(
+        finding_json: serde_json::Value,
+        opts: fallow_output::HealthActionOptions,
+        max_cyclomatic_threshold: u16,
+        max_cognitive_threshold: u16,
+        max_crap_threshold: f64,
+    ) -> Vec<serde_json::Value> {
+        let mut value = finding_json;
+        if let Some(map) = value.as_object_mut() {
+            map.entry("col".to_string())
+                .or_insert(serde_json::Value::from(0_u32));
+            map.entry("line_count".to_string())
+                .or_insert(serde_json::Value::from(0_u32));
+            map.entry("param_count".to_string())
+                .or_insert(serde_json::Value::from(0_u8));
+            map.entry("severity".to_string())
+                .or_insert(serde_json::Value::String("moderate".to_string()));
+        }
+        let violation = synthesize_complexity_violation(&value);
+        let ctx = fallow_output::HealthActionContext {
+            opts,
+            max_cyclomatic_threshold,
+            max_cognitive_threshold,
+            max_crap_threshold,
+            crap_refactor_band: 5,
+        };
+        let finding = fallow_output::HealthFinding::with_actions(violation, &ctx);
+        let serialized = serde_json::to_value(&finding).expect("serialize HealthFinding");
+        serialized["actions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Reads a JSON object with finding-shape fields and produces a
+    /// [`ComplexityViolation`]. Test-only: panics on schema mismatches so
+    /// authors notice when synthetic fixtures drift from the canonical
+    /// shape.
+    fn synthesize_complexity_violation(
+        value: &serde_json::Value,
+    ) -> fallow_output::ComplexityViolation {
+        use fallow_output::{CoverageSource, CoverageTier, ExceededThreshold, FindingSeverity};
+        let exceeded = match value["exceeded"].as_str().unwrap_or("crap") {
+            "cyclomatic" => ExceededThreshold::Cyclomatic,
+            "cognitive" => ExceededThreshold::Cognitive,
+            "both" => ExceededThreshold::Both,
+            "crap" => ExceededThreshold::Crap,
+            "cyclomatic_crap" => ExceededThreshold::CyclomaticCrap,
+            "cognitive_crap" => ExceededThreshold::CognitiveCrap,
+            "all" => ExceededThreshold::All,
+            other => panic!("unknown exceeded label: {other}"),
+        };
+        let severity = match value["severity"].as_str().unwrap_or("moderate") {
+            "moderate" => FindingSeverity::Moderate,
+            "high" => FindingSeverity::High,
+            "critical" => FindingSeverity::Critical,
+            other => panic!("unknown severity label: {other}"),
+        };
+        let coverage_tier = value
+            .get("coverage_tier")
+            .and_then(|v| v.as_str())
+            .map(|t| match t {
+                "none" => CoverageTier::None,
+                "partial" => CoverageTier::Partial,
+                "high" => CoverageTier::High,
+                other => panic!("unknown coverage_tier label: {other}"),
+            });
+        let coverage_source =
+            value
+                .get("coverage_source")
+                .and_then(|v| v.as_str())
+                .map(|s| match s {
+                    "istanbul" => CoverageSource::Istanbul,
+                    "estimated" => CoverageSource::Estimated,
+                    "estimated_component_inherited" => CoverageSource::EstimatedComponentInherited,
+                    other => panic!("unknown coverage_source label: {other}"),
+                });
+        fallow_output::ComplexityViolation {
+            path: std::path::PathBuf::from(value["path"].as_str().unwrap_or("src/x.ts")),
+            name: value["name"].as_str().unwrap_or("fn").to_string(),
+            line: u32::try_from(value["line"].as_u64().unwrap_or(0)).unwrap_or(0),
+            col: u32::try_from(value["col"].as_u64().unwrap_or(0)).unwrap_or(0),
+            cyclomatic: u16::try_from(value["cyclomatic"].as_u64().unwrap_or(0)).unwrap_or(0),
+            cognitive: u16::try_from(value["cognitive"].as_u64().unwrap_or(0)).unwrap_or(0),
+            line_count: u32::try_from(value["line_count"].as_u64().unwrap_or(0)).unwrap_or(0),
+            param_count: u8::try_from(value["param_count"].as_u64().unwrap_or(0)).unwrap_or(0),
+            react_hook_count: u16::try_from(value["react_hook_count"].as_u64().unwrap_or(0))
+                .unwrap_or(0),
+            react_jsx_max_depth: u16::try_from(value["react_jsx_max_depth"].as_u64().unwrap_or(0))
+                .unwrap_or(0),
+            react_prop_count: u16::try_from(value["react_prop_count"].as_u64().unwrap_or(0))
+                .unwrap_or(0),
+            react_hook_profile: value
+                .get("react_hook_profile")
+                .and_then(|p| serde_json::from_value(p.clone()).ok()),
+            exceeded,
+            effective_severity: None,
+            severity,
+            crap: value.get("crap").and_then(|v| v.as_f64()),
+            mutation: None,
+            coverage_pct: value.get("coverage_pct").and_then(|v| v.as_f64()),
+            coverage_tier,
+            coverage_source,
+            inherited_from: value
+                .get("inherited_from")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from),
+            component_rollup: value.get("component_rollup").and_then(|v| {
+                let map = v.as_object()?;
+                Some(fallow_output::ComponentRollup {
+                    component: map.get("component")?.as_str()?.to_string(),
+                    class_worst_function: map.get("class_worst_function")?.as_str()?.to_string(),
+                    class_cyclomatic: u16::try_from(map.get("class_cyclomatic")?.as_u64()?).ok()?,
+                    class_cognitive: u16::try_from(map.get("class_cognitive")?.as_u64()?).ok()?,
+                    template_path: std::path::PathBuf::from(map.get("template_path")?.as_str()?),
+                    template_cyclomatic: u16::try_from(map.get("template_cyclomatic")?.as_u64()?)
+                        .ok()?,
+                    template_cognitive: u16::try_from(map.get("template_cognitive")?.as_u64()?)
+                        .ok()?,
+                })
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn health_finding_has_actions() {
+        let actions = build_actions_for_finding_json(
+            serde_json::json!({
+                "path": "src/utils.ts",
+                "name": "processData",
+                "line": 10,
+                "col": 0,
+                "cyclomatic": 25,
+                "cognitive": 30,
+                "line_count": 150,
+                "exceeded": "both"
+            }),
+            fallow_output::HealthActionOptions::default(),
+            20,
+            15,
+            30.0,
+        );
+
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["type"], "refactor-function");
+        assert_eq!(actions[0]["auto_fixable"], false);
+        assert!(
+            actions[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("processData")
+        );
+        assert_eq!(actions[1]["type"], "suppress-line");
+        assert_eq!(
+            actions[1]["comment"],
+            "// fallow-ignore-next-line complexity"
+        );
+    }
+
+    #[test]
+    fn health_finding_suppress_has_placement() {
+        let actions = build_actions_for_finding_json(
+            serde_json::json!({
+                "path": "src/utils.ts",
+                "name": "processData",
+                "line": 10,
+                "col": 0,
+                "cyclomatic": 25,
+                "cognitive": 30,
+                "line_count": 150,
+                "exceeded": "both"
+            }),
+            fallow_output::HealthActionOptions::default(),
+            20,
+            15,
+            30.0,
+        );
+
+        assert_eq!(actions[1]["placement"], "above-function-declaration");
+    }
+
+    #[test]
+    fn html_template_health_finding_uses_html_suppression() {
+        let actions = build_actions_for_finding_json(
+            serde_json::json!({
+                "path": "src/app.component.html",
+                "name": "<template>",
+                "line": 1,
+                "col": 0,
+                "cyclomatic": 25,
+                "cognitive": 30,
+                "line_count": 40,
+                "exceeded": "both"
+            }),
+            fallow_output::HealthActionOptions::default(),
+            20,
+            15,
+            30.0,
+        );
+
+        let suppress = &actions[1];
+        assert_eq!(suppress["type"], "suppress-file");
+        assert_eq!(
+            suppress["comment"],
+            "<!-- fallow-ignore-file complexity -->"
+        );
+        assert_eq!(suppress["placement"], "top-of-template");
+    }
+
+    #[test]
+    fn inline_template_health_finding_uses_decorator_suppression() {
+        let actions = build_actions_for_finding_json(
+            serde_json::json!({
+                "path": "src/app.component.ts",
+                "name": "<template>",
+                "line": 5,
+                "col": 0,
+                "cyclomatic": 25,
+                "cognitive": 30,
+                "line_count": 40,
+                "exceeded": "both"
+            }),
+            fallow_output::HealthActionOptions::default(),
+            20,
+            15,
+            30.0,
+        );
+
+        let refactor = &actions[0];
+        assert_eq!(refactor["type"], "refactor-function");
+        assert!(
+            refactor["description"]
+                .as_str()
+                .unwrap()
+                .contains("template complexity")
+        );
+        let suppress = &actions[1];
+        assert_eq!(suppress["type"], "suppress-line");
+        assert_eq!(
+            suppress["description"],
+            "Suppress with an inline comment above the Angular decorator"
+        );
+        assert_eq!(suppress["placement"], "above-angular-decorator");
+    }
+
+    /// Helper: build a health JSON envelope with a single CRAP-only finding.
+    /// Default cognitive complexity is 12 (above the cognitive floor at the
+    /// default `max_cognitive_threshold / 2 = 7.5`); use
+    /// `crap_only_finding_envelope_with_cognitive` to exercise low-cog cases
+    /// (flat dispatchers, JSX render maps) where the cognitive floor should
+    /// suppress the secondary refactor.
+    fn crap_only_finding_envelope(
+        coverage_tier: Option<&str>,
+        cyclomatic: u16,
+        max_cyclomatic_threshold: u16,
+    ) -> serde_json::Value {
+        crap_only_finding_envelope_with_max_crap(
+            coverage_tier,
+            cyclomatic,
+            12,
+            max_cyclomatic_threshold,
+            15,
+            30.0,
+        )
+    }
+
+    fn crap_only_finding_envelope_with_cognitive(
+        coverage_tier: Option<&str>,
+        cyclomatic: u16,
+        cognitive: u16,
+        max_cyclomatic_threshold: u16,
+    ) -> serde_json::Value {
+        crap_only_finding_envelope_with_max_crap(
+            coverage_tier,
+            cyclomatic,
+            cognitive,
+            max_cyclomatic_threshold,
+            15,
+            30.0,
+        )
+    }
+
+    /// Build a synthetic health JSON envelope around a single typed
+    /// [`HealthFinding`] so the existing JSON-shaped assertions in this
+    /// module keep working after PR B2 of #384 moved action selection from
+    /// the JSON post-pass into [`HealthFinding::with_actions`]. Defaults to
+    /// the un-suppressed action context; callers that want to exercise the
+    /// `omit_suppress_line` path should go through
+    /// [`build_finding_envelope_with_ctx`].
+    fn crap_only_finding_envelope_with_max_crap(
+        coverage_tier: Option<&str>,
+        cyclomatic: u16,
+        cognitive: u16,
+        max_cyclomatic_threshold: u16,
+        max_cognitive_threshold: u16,
+        max_crap_threshold: f64,
+    ) -> serde_json::Value {
+        build_finding_envelope_with_ctx(
+            coverage_tier,
+            cyclomatic,
+            cognitive,
+            max_cyclomatic_threshold,
+            max_cognitive_threshold,
+            max_crap_threshold,
+            fallow_output::HealthActionOptions::default(),
+        )
+    }
+
+    /// Build a single-finding health JSON envelope with the supplied action
+    /// context. Used by the suppress-line gating tests to exercise the
+    /// `baseline-active` / `config-disabled` reasons.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test scaffold; positional envelope builder over independent metric/threshold knobs, bundling adds churn with no production value"
+    )]
+    fn build_finding_envelope_with_ctx(
+        coverage_tier: Option<&str>,
+        cyclomatic: u16,
+        cognitive: u16,
+        max_cyclomatic_threshold: u16,
+        max_cognitive_threshold: u16,
+        max_crap_threshold: f64,
+        action_opts: fallow_output::HealthActionOptions,
+    ) -> serde_json::Value {
+        let tier = coverage_tier.map(|t| match t {
+            "none" => fallow_output::CoverageTier::None,
+            "partial" => fallow_output::CoverageTier::Partial,
+            "high" => fallow_output::CoverageTier::High,
+            other => panic!("unknown coverage tier label: {other}"),
+        });
+        let violation = fallow_output::ComplexityViolation {
+            path: std::path::PathBuf::from("src/risk.ts"),
+            name: "computeScore".to_string(),
+            line: 12,
+            col: 0,
+            cyclomatic,
+            cognitive,
+            line_count: 40,
+            param_count: 0,
+            react_hook_count: 0,
+            react_jsx_max_depth: 0,
+            react_prop_count: 0,
+            react_hook_profile: None,
+            exceeded: fallow_output::ExceededThreshold::Crap,
+            effective_severity: None,
+            severity: fallow_output::FindingSeverity::Moderate,
+            crap: Some(35.5),
+            mutation: None,
+            coverage_pct: None,
+            coverage_tier: tier,
+            ..Default::default()
+        };
+        let ctx = fallow_output::HealthActionContext {
+            opts: action_opts,
+            max_cyclomatic_threshold,
+            max_cognitive_threshold,
+            max_crap_threshold,
+            crap_refactor_band: 5,
+        };
+        let finding = fallow_output::HealthFinding::with_actions(violation, &ctx);
+        let actions_meta = if action_opts.omit_suppress_line {
+            Some(serde_json::json!({
+                "suppression_hints_omitted": true,
+                "reason": action_opts.omit_reason.unwrap_or("unspecified"),
+                "scope": "health-findings",
+            }))
+        } else {
+            None
+        };
+        let mut envelope = serde_json::json!({
+            "findings": [serde_json::to_value(&finding).unwrap()],
+            "summary": {
+                "max_cyclomatic_threshold": max_cyclomatic_threshold,
+                "max_cognitive_threshold": max_cognitive_threshold,
+                "max_crap_threshold": max_crap_threshold,
+            },
+        });
+        if let Some(meta) = actions_meta
+            && let Some(map) = envelope.as_object_mut()
+        {
+            map.insert("actions_meta".to_string(), meta);
+        }
+        envelope
+    }
+
+    #[test]
+    fn crap_only_tier_none_emits_add_tests() {
+        let output = crap_only_finding_envelope(Some("none"), 6, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "add-tests"),
+            "tier=none crap-only must emit add-tests, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "increase-coverage"),
+            "tier=none must not emit increase-coverage"
+        );
+    }
+
+    #[test]
+    fn crap_only_tier_partial_emits_increase_coverage() {
+        let output = crap_only_finding_envelope(Some("partial"), 6, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "increase-coverage"),
+            "tier=partial crap-only must emit increase-coverage, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "add-tests"),
+            "tier=partial must not emit add-tests"
+        );
+    }
+
+    #[test]
+    fn crap_only_tier_high_emits_increase_coverage_when_full_coverage_can_clear_crap() {
+        let output = crap_only_finding_envelope(Some("high"), 20, 30);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "increase-coverage"),
+            "tier=high crap-only must still emit increase-coverage when full coverage can clear CRAP, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "refactor-function"),
+            "coverage-remediable crap-only findings should not get refactor-function unless near the cyclomatic threshold"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "add-tests"),
+            "tier=high must not emit add-tests"
+        );
+    }
+
+    #[test]
+    fn crap_only_emits_refactor_when_full_coverage_cannot_clear_crap() {
+        let output = crap_only_finding_envelope_with_max_crap(Some("high"), 35, 12, 50, 15, 30.0);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "refactor-function"),
+            "full-coverage-impossible CRAP-only finding must emit refactor-function, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "increase-coverage"),
+            "must not emit increase-coverage when even 100% coverage cannot clear CRAP"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "add-tests"),
+            "must not emit add-tests when even 100% coverage cannot clear CRAP"
+        );
+    }
+
+    #[test]
+    fn crap_only_far_below_threshold_no_secondary_refactor() {
+        let output = crap_only_finding_envelope(Some("none"), 6, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            !actions.iter().any(|a| a["type"] == "refactor-function"),
+            "low-CC crap-only should not get a secondary refactor-function"
+        );
+    }
+
+    #[test]
+    fn crap_only_near_threshold_low_cognitive_no_secondary_refactor() {
+        let output = crap_only_finding_envelope_with_cognitive(Some("none"), 17, 2, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "add-tests"),
+            "primary tier action still emits"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "refactor-function"),
+            "near-threshold CC with cognitive below floor must NOT emit secondary refactor (got {actions:?})"
+        );
+    }
+
+    #[test]
+    fn crap_only_near_threshold_high_cognitive_emits_secondary_refactor() {
+        let output = crap_only_finding_envelope_with_cognitive(Some("none"), 16, 10, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "add-tests"),
+            "primary tier action still emits"
+        );
+        assert!(
+            actions.iter().any(|a| a["type"] == "refactor-function"),
+            "near-threshold CC with cognitive above floor must emit secondary refactor (got {actions:?})"
+        );
+    }
+
+    #[test]
+    fn crap_only_secondary_refactor_respects_configured_band() {
+        let violation = fallow_output::ComplexityViolation {
+            path: std::path::PathBuf::from("src/risk.ts"),
+            name: "computeScore".to_string(),
+            line: 12,
+            col: 0,
+            cyclomatic: 14,
+            cognitive: 10,
+            line_count: 40,
+            param_count: 0,
+            react_hook_count: 0,
+            react_jsx_max_depth: 0,
+            react_prop_count: 0,
+            react_hook_profile: None,
+            exceeded: fallow_output::ExceededThreshold::Crap,
+            effective_severity: None,
+            severity: fallow_output::FindingSeverity::Moderate,
+            crap: Some(35.5),
+            mutation: None,
+            coverage_pct: None,
+            coverage_tier: Some(fallow_output::CoverageTier::None),
+            ..Default::default()
+        };
+        let narrow_ctx = fallow_output::HealthActionContext {
+            opts: fallow_output::HealthActionOptions::default(),
+            max_cyclomatic_threshold: 20,
+            max_cognitive_threshold: 15,
+            max_crap_threshold: 30.0,
+            crap_refactor_band: 5,
+        };
+        let wide_ctx = fallow_output::HealthActionContext {
+            crap_refactor_band: 6,
+            ..narrow_ctx
+        };
+
+        let narrow_actions = fallow_output::build_health_finding_actions(&violation, &narrow_ctx);
+        let wide_actions = fallow_output::build_health_finding_actions(&violation, &wide_ctx);
+
+        assert!(
+            !narrow_actions.iter().any(|a| {
+                matches!(
+                    a.kind,
+                    fallow_types::output_health::HealthFindingActionType::RefactorFunction
+                )
+            }),
+            "default band should not refactor a CRAP-only finding 6 below max cyclomatic"
+        );
+        assert!(
+            wide_actions.iter().any(|a| {
+                matches!(
+                    a.kind,
+                    fallow_types::output_health::HealthFindingActionType::RefactorFunction
+                )
+            }),
+            "configured wider band should emit the secondary refactor action"
+        );
+    }
+
+    #[test]
+    fn cyclomatic_only_emits_only_refactor_function() {
+        let actions = build_actions_for_finding_json(
+            serde_json::json!({
+                "path": "src/cyclo.ts",
+                "name": "branchy",
+                "line": 5,
+                "col": 0,
+                "cyclomatic": 25,
+                "cognitive": 10,
+                "line_count": 80,
+                "exceeded": "cyclomatic",
+            }),
+            fallow_output::HealthActionOptions::default(),
+            20,
+            15,
+            30.0,
+        );
+        assert!(
+            actions.iter().any(|a| a["type"] == "refactor-function"),
+            "non-CRAP findings emit refactor-function"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "add-tests"),
+            "non-CRAP findings must not emit add-tests"
+        );
+        assert!(
+            !actions.iter().any(|a| a["type"] == "increase-coverage"),
+            "non-CRAP findings must not emit increase-coverage"
+        );
+    }
+
+    #[test]
+    fn suppress_line_omitted_when_baseline_active() {
+        let output = build_finding_envelope_with_ctx(
+            Some("none"),
+            6,
+            12,
+            20,
+            15,
+            30.0,
+            fallow_output::HealthActionOptions {
+                omit_suppress_line: true,
+                omit_reason: Some("baseline-active"),
+            },
+        );
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            !actions.iter().any(|a| a["type"] == "suppress-line"),
+            "baseline-active must not emit suppress-line, got {actions:?}"
+        );
+        assert_eq!(
+            output["actions_meta"]["suppression_hints_omitted"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(output["actions_meta"]["reason"], "baseline-active");
+        assert_eq!(output["actions_meta"]["scope"], "health-findings");
+    }
+
+    #[test]
+    fn suppress_line_omitted_when_config_disabled() {
+        let output = build_finding_envelope_with_ctx(
+            Some("none"),
+            6,
+            12,
+            20,
+            15,
+            30.0,
+            fallow_output::HealthActionOptions {
+                omit_suppress_line: true,
+                omit_reason: Some("config-disabled"),
+            },
+        );
+        assert_eq!(output["actions_meta"]["reason"], "config-disabled");
+    }
+
+    #[test]
+    fn suppress_line_emitted_by_default() {
+        let output = crap_only_finding_envelope(Some("none"), 6, 20);
+        let actions = output["findings"][0]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| a["type"] == "suppress-line"),
+            "default opts must emit suppress-line"
+        );
+        assert!(
+            output.get("actions_meta").is_none(),
+            "actions_meta must be absent when no omission occurred"
+        );
+    }
+
+    /// Drift guard: every action `type` value emitted by the action builder
+    /// must appear in `docs/output-schema.json`'s `HealthFindingAction.type`
+    /// enum. Without this guard the code can emit a type, such as `add-tests` for
+    /// CRAP findings, that the schema does not list, and every consumer that
+    /// validates against the schema silently gets schema-invalid output.
+    #[test]
+    fn every_emitted_health_action_type_is_in_schema_enum() {
+        let cases = [
+            ("crap", Some("none"), 6_u16, 20_u16),
+            ("crap", Some("partial"), 6, 20),
+            ("crap", Some("high"), 12, 20),
+            ("crap", Some("none"), 16, 20), // near threshold => secondary refactor
+            ("cyclomatic", None, 25, 20),
+            ("cognitive_crap", Some("partial"), 6, 20),
+            ("all", Some("none"), 25, 20),
+        ];
+
+        let mut emitted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (exceeded, tier, cc, max) in cases {
+            let mut finding = serde_json::json!({
+                "path": "src/x.ts",
+                "name": "fn",
+                "line": 1,
+                "col": 0,
+                "cyclomatic": cc,
+                "cognitive": 5,
+                "line_count": 10,
+                "exceeded": exceeded,
+                "crap": 35.0,
+            });
+            if let Some(t) = tier {
+                finding["coverage_tier"] = serde_json::Value::String(t.to_owned());
+            }
+            let actions = build_actions_for_finding_json(
+                finding,
+                fallow_output::HealthActionOptions::default(),
+                max,
+                15,
+                30.0,
+            );
+            for action in &actions {
+                if let Some(ty) = action["type"].as_str() {
+                    emitted.insert(ty.to_owned());
+                }
+            }
+        }
+
+        let schema_path = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+        )
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("output-schema.json");
+        let raw = std::fs::read_to_string(&schema_path)
+            .expect("docs/output-schema.json must be readable for the drift-guard test");
+        let schema: serde_json::Value = serde_json::from_str(&raw).expect("schema parses");
+        let type_field = &schema["definitions"]["HealthFindingAction"]["properties"]["type"];
+        let type_def = if let Some(reference) = type_field.get("$ref").and_then(|r| r.as_str()) {
+            let name = reference
+                .strip_prefix("#/definitions/")
+                .expect("HealthFindingAction.type $ref points into #/definitions/");
+            &schema["definitions"][name]
+        } else {
+            type_field
+        };
+        let mut enum_values: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(arr) = type_def.get("enum").and_then(|e| e.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    enum_values.insert(s.to_owned());
+                }
+            }
+        }
+        if let Some(arr) = type_def.get("oneOf").and_then(|e| e.as_array()) {
+            for branch in arr {
+                if let Some(s) = branch.get("const").and_then(|c| c.as_str()) {
+                    enum_values.insert(s.to_owned());
+                }
+            }
+        }
+        assert!(
+            !enum_values.is_empty(),
+            "could not extract HealthFindingActionType variants from schema (neither `enum` nor `oneOf` with `const` branches)"
+        );
+
+        for ty in &emitted {
+            assert!(
+                enum_values.contains(ty),
+                "build_health_finding_actions emitted action type `{ty}` but \
+                 docs/output-schema.json HealthFindingAction.type enum does \
+                 not list it. Add it to the schema (and any downstream \
+                 typed consumers) when introducing a new action type."
+            );
+        }
+    }
+
+    /// Regression for issue #412: prevent reintroduction of the legacy
+    /// `inject_*` / `augment_*` post-pass pattern in this file. Every
+    /// JSON `actions[]` array on every finding type should flow from a
+    /// typed `serde(flatten)` envelope, not from a post-construction
+    /// mutation of a `serde_json::Value` tree.
+    ///
+    /// The allow-list mirrors the `HAND_MAINTAINED_ALLOW_LIST` pattern
+    /// in `crates/cli/src/bin/schema_emit.rs`: each entry pairs a name
+    /// with the issue that retires it. It is empty today; any addition
+    /// needs an issue reference in the same commit. The gate also
+    /// asserts no STALE entries, so removing a function without
+    /// removing its allow-list entry fails the test and forces the
+    /// cleanup commit.
+    #[test]
+    fn no_new_post_pass_helpers_in_json_rs() {
+        const POST_PASS_ALLOW_LIST: &[(&str, &str)] = &[];
+        let source_path = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+        )
+        .join("src")
+        .join("report")
+        .join("json.rs");
+        let source = std::fs::read_to_string(&source_path).expect(
+            "crates/cli/src/report/json.rs must be readable for the post-pass drift-guard test",
+        );
+        let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for line in source.lines() {
+            if let Some(name) = extract_post_pass_fn_name(line) {
+                found.insert(name.to_owned());
+            }
+        }
+        let allow: std::collections::BTreeSet<&'static str> =
+            POST_PASS_ALLOW_LIST.iter().map(|(name, _)| *name).collect();
+        let unexpected: Vec<&str> = found
+            .iter()
+            .filter(|name| !allow.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        let stale: Vec<&str> = allow
+            .iter()
+            .filter(|name| !found.contains(**name))
+            .copied()
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "new post-pass helper(s) defined in crates/cli/src/report/json.rs are not in \
+             POST_PASS_ALLOW_LIST: {unexpected:?}.\n\
+             The typed `serde(flatten)` envelope is the source of truth for `actions[]` on \
+             every finding. If a new post-pass is genuinely needed, file a tracking issue, \
+             add the entry to POST_PASS_ALLOW_LIST with the issue link as the reason, and \
+             reference the issue in the PR body. See issue #412 for context."
+        );
+        assert!(
+            stale.is_empty(),
+            "stale entries in POST_PASS_ALLOW_LIST (function no longer defined in \
+             crates/cli/src/report/json.rs): {stale:?}.\n\
+             Remove them in the same commit that retired the function."
+        );
+    }
+
+    /// Extracts an `inject_<name>` or `augment_<name>` identifier from a
+    /// Rust function-definition line, handling `pub`, `pub(...)`,
+    /// `async`, `const`, and `unsafe` modifiers. Returns `None` for
+    /// non-definition lines (comments, call sites, doc strings).
+    fn extract_post_pass_fn_name(line: &str) -> Option<&str> {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            return None;
+        }
+        let mut rest = trimmed;
+        if let Some(after) = rest.strip_prefix("pub") {
+            let after = after.trim_start();
+            rest = if let Some(after) = after.strip_prefix('(') {
+                let close = after.find(')')?;
+                after[close + 1..].trim_start()
+            } else {
+                after
+            };
+        }
+        for prefix in ["async ", "const ", "unsafe "] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                rest = after.trim_start();
+            }
+        }
+        let after_fn = rest.strip_prefix("fn ")?;
+        let name_end = after_fn
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(after_fn.len());
+        let name = &after_fn[..name_end];
+        if name.starts_with("inject_") || name.starts_with("augment_") {
+            Some(name)
+        } else {
+            None
+        }
+    }
+}
