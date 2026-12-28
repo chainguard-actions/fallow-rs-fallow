@@ -1,0 +1,71 @@
+---
+source: crates/cli/tests/integration/snapshot_tests.rs
+assertion_line: 3163
+expression: json_str
+---
+[
+  {
+    "type": "issue",
+    "check_name": "fallow/high-cyclomatic-complexity",
+    "description": "'processData' has cyclomatic complexity 25 (threshold: 20)",
+    "categories": [
+      "Complexity"
+    ],
+    "severity": "major",
+    "fingerprint": "59b88a1f5ecc2e2a",
+    "location": {
+      "path": "src/complex.ts",
+      "lines": {
+        "begin": 42
+      }
+    }
+  },
+  {
+    "type": "issue",
+    "check_name": "fallow/high-cognitive-complexity",
+    "description": "'processData' has cognitive complexity 30 (threshold: 15)",
+    "categories": [
+      "Complexity"
+    ],
+    "severity": "major",
+    "fingerprint": "4f086cab76f7b078",
+    "location": {
+      "path": "src/complex.ts",
+      "lines": {
+        "begin": 42
+      }
+    }
+  },
+  {
+    "type": "issue",
+    "check_name": "fallow/runtime-review-required",
+    "description": "'coldPath' runtime coverage verdict: review required (0 invocations)",
+    "categories": [
+      "Bug Risk"
+    ],
+    "severity": "major",
+    "fingerprint": "8ad72b7a0b4f6fb2",
+    "location": {
+      "path": "src/cold.ts",
+      "lines": {
+        "begin": 14
+      }
+    }
+  },
+  {
+    "type": "issue",
+    "check_name": "fallow/runtime-coverage-unavailable",
+    "description": "'lateBound' runtime coverage verdict: coverage unavailable (untracked)",
+    "categories": [
+      "Bug Risk"
+    ],
+    "severity": "minor",
+    "fingerprint": "a4bc61bb1ba59529",
+    "location": {
+      "path": "src/unknown.ts",
+      "lines": {
+        "begin": 8
+      }
+    }
+  }
+]

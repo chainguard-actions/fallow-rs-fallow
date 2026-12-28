@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Compare fallow and knip JSON outputs and produce a conformance report.
+
+Usage:
+    python3 compare.py <fallow.json> <knip.json> <project_root>
+
+Reads the JSON output from both tools, normalizes them into comparable
+(file, export_name, rule) tuples, and reports agreement/disagreement.
+
+Outputs a structured JSON report to stdout.
+"""
+
+import json
+import os
+import sys
+from collections import Counter
+
+
+# Rule mapping: fallow key -> knip key
+FALLOW_TO_KNIP = {
+    "unused_files": "files",
+    "unused_exports": "exports",
+    "unused_types": "types",
+    "unused_dependencies": "dependencies",
+    "unused_dev_dependencies": "devDependencies",
+    "unresolved_imports": "unresolved",
+    "unlisted_dependencies": "unlisted",
+    "duplicate_exports": "duplicates",
+    "unused_enum_members": "enumMembers",
+    "unused_class_members": "classMembers",
+}
+
+KNIP_TO_FALLOW = {v: k for k, v in FALLOW_TO_KNIP.items()}
+
+
+def normalize_path(path, project_root):
+    """Normalize a file path to be relative to the project root."""
+    # Handle both absolute and relative paths
+    if os.path.isabs(path):
+        try:
+            path = os.path.relpath(path, project_root)
+        except ValueError:
+            pass
+    # Normalize separators to forward slashes for cross-platform consistency
+    path = path.replace(os.sep, "/")
+    # Strip leading ./ if present
+    if path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def named_export(details):
+    return details["export_name"]
+
+
+def named_package(details):
+    return details["package_name"]
+
+
+def named_member(details):
+    return f"{details['parent_name']}.{details['member_name']}"
+
+
+# Rule of a v4 fallow finding -> (fallow key, name of the finding).
+FALLOW_RULES = {
+    "unused-file": ("unused_files", lambda details: ""),
+    "unused-export": ("unused_exports", named_export),
+    "unused-type": ("unused_types", named_export),
+    "unused-dependency": ("unused_dependencies", named_package),
+    "unused-dev-dependency": ("unused_dev_dependencies", named_package),
+    "unresolved-import": ("unresolved_imports", lambda details: details["specifier"]),
+    "unlisted-dependency": ("unlisted_dependencies", named_package),
+    "duplicate-export": ("duplicate_exports", named_export),
+    "unused-enum-member": ("unused_enum_members", named_member),
+    "unused-class-member": ("unused_class_members", named_member),
+}
+
+# Findings about a package have package.json as their file.
+PACKAGE_KEYS = {
+    "unused_dependencies",
+    "unused_dev_dependencies",
+    "unlisted_dependencies",
+}
+
+
+def fallow_rows(data):
+    """Return the findings of a v4 dead-code report, or exit on another shape.
+
+    A report in an unknown shape must not count as a report without findings.
+    """
+    if data.get("kind") != "dead-code" or data.get("protocol_version") != 1:
+        sys.exit("Error: the fallow output is not a v4 dead-code report")
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        sys.exit("Error: the fallow report has no findings list")
+    summary = data.get("summary") or {}
+    total = summary.get("total_findings")
+    if len(findings) != total:
+        sys.exit(f"Error: fallow reports {total} findings but lists {len(findings)}")
+    if Counter(row["rule"] for row in findings) != summary.get("by_rule"):
+        sys.exit("Error: the fallow findings differ from summary.by_rule")
+    return findings
+
+
+def extract_fallow_findings(data, project_root):
+    """Extract normalized (file, name, rule) tuples from fallow JSON."""
+    issues = set()
+    for row in fallow_rows(data):
+        if row["rule"] not in FALLOW_RULES:
+            continue
+        key, name_of = FALLOW_RULES[row["rule"]]
+        details = row["details"]
+        name = name_of(details)
+        if key in PACKAGE_KEYS:
+            paths = ["package.json"]
+        elif key == "duplicate_exports":
+            paths = [location["path"] for location in details["locations"]]
+        else:
+            paths = [details["path"]]
+        for path in paths:
+            issues.add((normalize_path(path, project_root), name, key))
+    return issues
+
+
+def flat_items(items):
+    """Yield each item, and each member of a nested group of items."""
+    for item in items:
+        if isinstance(item, list):
+            yield from item
+        else:
+            yield item
+
+
+def member_names(members):
+    """Return `Parent.member` for each Knip member, in the v5 and v6 shapes."""
+    if isinstance(members, dict):
+        return [f"{parent}.{item['name']}" for parent, items in members.items() for item in items]
+    return [f"{item['namespace']}.{item['name']}" for item in members]
+
+
+def extract_knip_findings(data, project_root):
+    """Extract normalized (file, name, rule) tuples from knip JSON.
+
+    Knip JSON format (v6):
+    {
+      "issues": [
+        {
+          "file": "path",
+          "files": [{"name": "path"}],
+          "dependencies": [{"name": "...", "line": N, "col": N, "pos": N}],
+          "devDependencies": [...],
+          "exports": [{"name": "...", "line": N, "col": N, "pos": N}],
+          "types": [...],
+          "unresolved": [...],
+          "unlisted": [...],
+          "duplicates": [[{"name": "..."}, {"name": "..."}]],
+          "enumMembers": [{"name": "...", "namespace": "EnumName"}],
+          ...
+        }
+      ]
+    }
+
+    Knip v5 lists unused files at the root, and lists enum and class members
+    in an object with the parent name as key.
+    """
+    issues = set()
+
+    for filepath in data.get("files", []):
+        path = normalize_path(filepath, project_root)
+        issues.add((path, "", "unused_files"))
+
+    # Per-file issues
+    for file_entry in data.get("issues", []):
+        filepath = file_entry.get("file", "")
+        path = normalize_path(filepath, project_root)
+
+        if file_entry.get("files"):
+            issues.add((path, "", "unused_files"))
+
+        # Named rules where values are [{name, line, col, pos}]
+        named_types = {
+            "dependencies": "unused_dependencies",
+            "devDependencies": "unused_dev_dependencies",
+            "exports": "unused_exports",
+            "types": "unused_types",
+            "unresolved": "unresolved_imports",
+            "unlisted": "unlisted_dependencies",
+            "duplicates": "duplicate_exports",
+        }
+
+        for knip_key, fallow_type in named_types.items():
+            for item in flat_items(file_entry.get(knip_key, [])):
+                name = item.get("name", "") if isinstance(item, dict) else str(item)
+                # For dependency types, use package.json as the file
+                if fallow_type in (
+                    "unused_dependencies",
+                    "unused_dev_dependencies",
+                    "unlisted_dependencies",
+                ):
+                    issues.add(("package.json", name, fallow_type))
+                else:
+                    issues.add((path, name, fallow_type))
+
+        for knip_key, fallow_type in (
+            ("enumMembers", "unused_enum_members"),
+            ("classMembers", "unused_class_members"),
+        ):
+            for name in member_names(file_entry.get(knip_key, [])):
+                issues.add((path, name, fallow_type))
+
+    return issues
+
+
+def compare_findings(fallow_findings, knip_findings):
+    """Compare two sets of issues and produce a comparison report."""
+    agreed = fallow_findings & knip_findings
+    fallow_only = fallow_findings - knip_findings
+    knip_only = knip_findings - fallow_findings
+    total_unique = len(fallow_findings | knip_findings)
+
+    agreement_pct = (len(agreed) / total_unique * 100) if total_unique > 0 else 100.0
+
+    return {
+        "agreed": sorted(agreed),
+        "fallow_only": sorted(fallow_only),
+        "knip_only": sorted(knip_only),
+        "total_unique": total_unique,
+        "agreement_pct": round(agreement_pct, 1),
+    }
+
+
+def build_report(fallow_findings, knip_findings, comparison):
+    """Build a structured JSON report from the comparison."""
+    # Break down by rule
+    all_types = set()
+    for _, _, rule in fallow_findings | knip_findings:
+        all_types.add(rule)
+
+    by_type = {}
+    for rule in sorted(all_types):
+        f_typed = {(f, n, t) for f, n, t in fallow_findings if t == rule}
+        k_typed = {(f, n, t) for f, n, t in knip_findings if t == rule}
+        agreed = f_typed & k_typed
+        f_only = f_typed - k_typed
+        k_only = k_typed - f_typed
+        total = len(f_typed | k_typed)
+        pct = (len(agreed) / total * 100) if total > 0 else 100.0
+
+        by_type[rule] = {
+            "fallow_count": len(f_typed),
+            "knip_count": len(k_typed),
+            "agreed": len(agreed),
+            "fallow_only": len(f_only),
+            "knip_only": len(k_only),
+            "agreement_pct": round(pct, 1),
+        }
+
+    def finding_to_dict(issue):
+        return {"file": issue[0], "name": issue[1], "type": issue[2]}
+
+    return {
+        "summary": {
+            "fallow_total": len(fallow_findings),
+            "knip_total": len(knip_findings),
+            "agreed": len(comparison["agreed"]),
+            "fallow_only": len(comparison["fallow_only"]),
+            "knip_only": len(comparison["knip_only"]),
+            "agreement_pct": comparison["agreement_pct"],
+        },
+        "by_type": by_type,
+        "details": {
+            "agreed": [finding_to_dict(i) for i in comparison["agreed"]],
+            "fallow_only": [finding_to_dict(i) for i in comparison["fallow_only"]],
+            "knip_only": [finding_to_dict(i) for i in comparison["knip_only"]],
+        },
+    }
+
+
+def main():
+    if len(sys.argv) != 4:
+        print(
+            f"Usage: {sys.argv[0]} <fallow.json> <knip.json> <project_root>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    fallow_path = sys.argv[1]
+    knip_path = sys.argv[2]
+    project_root = os.path.abspath(sys.argv[3])
+
+    with open(fallow_path) as f:
+        fallow_data = json.load(f)
+
+    with open(knip_path) as f:
+        knip_data = json.load(f)
+
+    fallow_findings = extract_fallow_findings(fallow_data, project_root)
+    knip_findings = extract_knip_findings(knip_data, project_root)
+    comparison = compare_findings(fallow_findings, knip_findings)
+    report = build_report(fallow_findings, knip_findings, comparison)
+
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

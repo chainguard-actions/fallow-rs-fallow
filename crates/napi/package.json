@@ -1,0 +1,87 @@
+{
+  "name": "@fallow-cli/fallow-node",
+  "version": "4.0.1",
+  "description": "Native Node.js bindings for fallow: dead code, duplication, architecture rules, import cycles, complexity hotspots, and health checks for TypeScript and JavaScript.",
+  "main": "loader.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./loader.mjs",
+      "default": "./loader.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "loader.js",
+    "loader.mjs",
+    "type-aware-command.js",
+    "index.d.ts",
+    "types",
+    "README.md"
+  ],
+  "keywords": [
+    "fallow",
+    "typescript",
+    "javascript",
+    "dead-code",
+    "duplication",
+    "complexity",
+    "napi"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fallow-rs/fallow.git",
+    "directory": "crates/napi"
+  },
+  "homepage": "https://fallow.tools/docs/",
+  "funding": "https://github.com/sponsors/fallow-rs",
+  "bugs": {
+    "url": "https://github.com/fallow-rs/fallow/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "napi": {
+    "binaryName": "fallow-node",
+    "packageName": "@fallow-cli/fallow-node",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "aarch64-pc-windows-msvc",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --profile napi-release --platform --no-js && npm run publish:prepare",
+    "build:debug": "napi build --platform --no-js && npm run publish:prepare",
+    "publish:prepare": "node scripts/write-dts-entry.mjs",
+    "prepack": "npm run publish:prepare",
+    "prepublishOnly": "npm run publish:prepare",
+    "artifacts": "napi artifacts",
+    "create-npm-dirs": "napi create-npm-dirs",
+    "pretest": "npm run publish:prepare",
+    "test": "node test.mjs && node tests/package-imports.mjs && node tests/pack-types.mjs"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.12.0",
+    "ajv": "8.20.0"
+  },
+  "optionalDependencies": {
+    "@fallow-cli/fallow-node-darwin-arm64": "4.0.1",
+    "@fallow-cli/fallow-node-darwin-x64": "4.0.1",
+    "@fallow-cli/fallow-node-linux-arm64-gnu": "4.0.1",
+    "@fallow-cli/fallow-node-linux-arm64-musl": "4.0.1",
+    "@fallow-cli/fallow-node-linux-x64-gnu": "4.0.1",
+    "@fallow-cli/fallow-node-linux-x64-musl": "4.0.1",
+    "@fallow-cli/fallow-node-win32-arm64-msvc": "4.0.1",
+    "@fallow-cli/fallow-node-win32-x64-msvc": "4.0.1",
+    "fallow-similar-code": "4.0.1",
+    "fallow-type-aware": "4.0.1"
+  }
+}

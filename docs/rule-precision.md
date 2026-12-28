@@ -1,0 +1,236 @@
+# Rule precision
+
+`benchmarks/rule-precision.json` records the measured precision of each rule.
+The [summary](../benchmarks/rule-precision-summary.md) shows the same data as a
+table. The
+script `scripts/rule-precision.mjs` writes the summary from the JSON file. Do
+not edit the summary by hand.
+
+Precision is the share of real findings among the real and noise verdicts of
+a seeded random sample of the findings of a rule. The sample takes the same
+number of findings from each project, so a project with few findings gets a
+larger share of its findings sampled. The estimate therefore weights the
+precision of each project by its count of findings. The range weights the
+exact (Clopper-Pearson) interval of each project at the Bonferroni level
+`0.05 / projects`, so it holds with at least 95 percent probability. The range
+describes the rule on code in general, so even a rule whose findings were all
+reviewed keeps a range. When a project has findings but no real or noise
+verdict, the summary shows `n/a` and names the project. A high precision means that a user can act on a finding
+without a second look. The ledger does not measure recall. If a rule reports
+no findings, its precision is unknown.
+
+## Default security categories
+
+To report a category by default without source evidence, `fallow security`
+requires a weighted precision estimate of at least 90%. The test in
+[`scripts/rule-precision.test.mjs`](../scripts/rule-precision.test.mjs)
+checks the estimate for the command without flags. Each project with
+findings needs at least one `real` or `noise` verdict.
+
+For [#6673](https://github.com/fallow-rs/fallow/issues/6673), the v4 run
+used `security --candidates` so the default filter could not hide
+`server-only-import`. All eight pinned projects reported zero matches.
+The same run reproduced the 242 `client-server-leak` findings on Dub.
+The ledger records the eight counts and one review of the empty sample.
+There were no verdicts, so the summary shows `n/a`. Without an estimate,
+`server-only-import` stays opt-in. Use `--candidates` or list
+`server-only-import` in `security.candidates`.
+
+## Default errors
+
+A rule can default to `error` only if its weighted precision is at least 80%
+before rounding and its sample has at least 30 real or noise verdicts.
+Each project with findings must have at least one such verdict. The test
+`default_errors_meet_the_precision_floor` checks the default command without
+flags. It checks the conditional error for unused class members against the
+separate `dead-code --type-aware` row. A high score alone does not make a
+team convention an error.
+
+The rules `boundary-violation`, `boundary-coverage` and
+`boundary-call-violation` are exceptions to this floor, because the user
+declares the rule. They report nothing until the config has `boundaries`, and
+then they report only what that config forbids. The test lists each exception
+with its reason. Do not add a rule that decides by itself what is wrong.
+
+An explicit `unused-class-members` setting takes precedence over the
+type-aware default. To retain automatic promotion, omit the key. A serialized
+`RulesConfig` includes all default severities. Loading it as a project config
+makes the class member warning explicit.
+
+## Corpus
+
+The `corpus` object of the ledger pins each project to a full commit SHA. The
+projects are public, and no earlier false-positive fix used them, so no rule
+was tuned on them. Do not tune a rule on a corpus project and then record its
+row from the same project. When a fix needs a project for tuning, record the
+row on the other projects, or add a new held-out project.
+
+A project with `"default": false` joins a sample only when `--projects` names
+it. Such a project holds the findings of rules that the default projects do
+not report, for example the rules of one framework. The rows of the other
+rules then stay comparable over time, because a new sample of such a rule
+takes the same default projects.
+
+## Method
+
+1. Build fallow from the commit that you measure.
+2. Take the sample:
+
+   ```bash
+   node scripts/rule-precision.mjs sample \
+     --fallow-bin target/debug/fallow \
+     --corpus-dir ~/Library/Caches/fallow-precision-corpus \
+     --out <work dir> \
+     --command dead-code
+   ```
+
+   The script checks out each project at its pinned commit, in its own clean
+   repository. It installs the dependencies from the lockfile once per commit,
+   with install scripts off. Then it runs
+   `fallow <command> <args> --format json --quiet --no-cache` in the project
+   root. `--args="--css --coverage-gaps"` passes flags to fallow, for example
+   to turn on opt-in sections or `--type-aware`. `--enable-rules a,b` turns on
+   config-only rules at `warn` through a temporary config file outside the
+   checkout, so the checkout stays clean. Without `--rules`, `--enable-rules`
+   samples only the enabled rules.
+
+   The rule of a finding comes from its finding ID (`dc1:<rule>:...`).
+   `health` and `duplication` findings have no finding ID, so the script gives each
+   one an ID from its identifying fields: the fingerprint of a clone group,
+   the path of an untested file, or the code, path, line and value of a
+   styling finding. For each rule and project, the script takes up to 30
+   findings (`--sample-size`) in a seeded random order. The seed is the rule,
+   the project and the commit, so the same binary gives the same sample.
+   `--rules a,b` keeps only some rules. `--projects a,b` runs only the named
+   projects.
+
+   For each rule, the script writes these files to `<work dir>/<rule>/`:
+
+   - `sample.json`: the sampled finding IDs and the finding counts;
+   - `review.json`: each sampled finding with its file, line and a code excerpt;
+   - `contract.txt`: the `fallow explain <rule>` text, which states the claim
+     of the rule. A rule without explain text gets a `NO CONTRACT` line and a
+     warning: write its claim there, for example from the JSON output schema,
+     before the review;
+   - `all-findings.json`: the file and line of every finding of the rule, not
+     only the sample.
+3. Give these files to a reviewer who did not write or tune the rule.
+   `scripts/rule-precision/reviewer-brief.md` is the brief: fill in its
+   `{PLACEHOLDERS}` for each rule. The
+   reviewer opens the code of each finding and judges it against the claim in
+   `contract.txt`. A fix that also needs edits at other sites, for example the
+   call sites of an unused prop, does not make a finding noise. A file whose
+   only importers are also in `all-findings.json` is still unreachable, so the
+   reviewer follows the chain to its root. The reviewer does not see the counts
+   of earlier rows.
+4. Record the verdicts:
+
+   ```bash
+   node scripts/rule-precision.mjs record \
+     --in <work dir>/<rule> \
+     --verdicts <verdicts file>
+   ```
+
+   The command refuses a verdict file that misses a sampled finding, has two
+   verdicts for one finding, or has a finding that is not in the sample. It
+   replaces the earlier row with the same rule, command and flags, so
+   `dead-code` and `dead-code --type-aware` keep separate rows, and writes the
+   summary again.
+
+   For a rule where one review is not stable, give `--verdicts` once for each
+   independent review. The first two reviews cover the whole sample. A third
+   review covers the findings where the first two disagree, and the majority
+   verdict wins. With no majority, the verdict is `unsure`. The row records the
+   count of reviews and the share of findings where the first two agree.
+5. Run `node scripts/rule-precision.mjs check`. `npm run test:scripts` runs the
+   same check.
+
+## Verdict file
+
+```json
+{
+  "reviewed_on": "2026-11-25",
+  "verdicts": [
+    { "project": "plane", "id": "<finding_id>", "verdict": "real" },
+    {
+      "project": "plane",
+      "id": "<finding_id>",
+      "verdict": "noise",
+      "class": "framework convention export",
+      "reason": "Next.js reads generateMetadata from the page file."
+    }
+  ]
+}
+```
+
+## Verdicts
+
+Judge the finding against the contract of the command that reported it. For
+`dead-code` in the default mode, test files count as users.
+
+- `real`: the claim of the rule is true for the finding. For example, the
+  export has no user, so the removal of the `export` keyword changes no
+  behavior. A finding stays `real` when the code is like this on purpose:
+  two standalone examples that copy each other are still duplicated code.
+  For `untested-file` and `untested-export`, a test dependency path is a
+  chain of imports from a test file. A browser, HTTP or subprocess test that
+  reaches the code only at runtime does not import it, so the claim holds.
+  Code that only an end-to-end test runner starts, such as the app of a
+  Playwright `webServer`, is not runtime code, so a finding on it is noise.
+  A `fallow security` finding is a candidate for verification, not a
+  confirmed vulnerability. Its claim is the data flow or reach that the
+  explain text and the `evidence` of the finding state. The finding is
+  `real` when that flow or reach exists in the code, also when an attack
+  needs more steps.
+- `noise`: the claim is false, or the fix changes behavior. Give a
+  `class` that names the cause, for example "framework convention export",
+  "dynamic import by string", or "used by a script outside the source tree".
+  Use the same class name for the same cause across rules.
+- `unsure`: the code does not decide it, for example a use that only a
+  deployment config outside the repository can show. Keep this verdict rare.
+  The ratio leaves it out, and the summary shows its count.
+
+## Scope
+
+A row needs a claim that a reviewer can call true or false for one finding.
+These `health` outputs have no row:
+
+- complexity findings, file scores and large functions: the claim is a
+  computed number above a threshold;
+- hotspots and refactoring targets: they rank files, and a rank is not true
+  or false.
+
+`fallow duplication` clone groups and mirrored directories have rows, and so do the
+`health` coverage gaps, shallow directories and styling findings. Each
+`fallow security` category has its own row, with `--command security`.
+
+The sampler skips rules with no findings. For example, `boundary-violation`,
+`boundary-call-violation`, `boundary-coverage` and `policy-violation` need a
+`boundaries` or `rulePacks` config. No corpus project has one. Most framework
+rules also report nothing on the framework projects.
+
+The `server-only-import` row records an explicit check for default visibility.
+To repeat it, run `fallow security --candidates --format json --quiet --no-cache`
+with the local binary in each pinned checkout and count findings with
+`rule` equal to `server-only-import`.
+
+## Freshness
+
+Each row records the fallow version and the date of its review. A rule change
+that can change the precision needs a new row. The check does not fail on old
+rows, because the corpus run costs review time.
+
+To measure a rule again after a fix, take a new sample with the new binary on
+the same pinned commits. A finding with the same finding ID as before points at
+the same code, so its earlier verdict carries over. Only the new findings in
+the sample need a review. `carry` does this split:
+
+```bash
+node scripts/rule-precision.mjs carry --in <new rule sample dir> \
+  --from <old verdicts.r1.json> --from <old verdicts.r2.json>
+```
+
+Give one `--from` for each earlier review, with the full review first. `carry`
+writes `carried.0.json`, `carried.1.json` and so on, and `review.new.json` with
+the findings that need a review. Merge the new verdicts of each reviewer into
+its carried file, then pass each merged file to `record` as one `--verdicts`.

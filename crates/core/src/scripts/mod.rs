@@ -1,0 +1,2539 @@
+//! Lightweight shell command parser for package.json scripts.
+//!
+//! Extracts:
+//! - **Binary names** → mapped to npm package names for dependency usage detection
+//! - **`--config` arguments** → file paths for entry point discovery
+//! - **Positional file arguments** → file paths for entry point discovery
+//!
+//! Handles env var prefixes (`cross-env`, `dotenv`, `KEY=value`), package manager
+//! runners (`npx`, `pnpm exec`, `yarn dlx`), and Node.js runners (`node`, `tsx`,
+//! `ts-node`). Shell operators (`&&`, `||`, `;`, `|`, `&`) are split correctly.
+
+mod argument_entries;
+pub use argument_entries::{
+    ArgumentEntries, argument_entries, is_glob, is_script_runtime, listed_runs_modules,
+};
+mod bin_paths;
+pub use bin_paths::normalize_script_entry_pattern;
+mod borp;
+pub mod ci;
+mod ci_action_inputs;
+pub mod command_args;
+#[cfg(test)]
+mod command_forms_tests;
+mod command_wrappers;
+mod concurrently;
+use concurrently::{CONCURRENTLY, concurrently_inline_commands};
+mod expansion;
+use expansion::{ExpansionBudget, ScriptExpansion};
+mod config_tasks;
+mod file_target_tools;
+mod flag_credits;
+pub mod hooks;
+mod invoked_binaries;
+#[cfg(test)]
+use invoked_binaries::script_binaries;
+pub use invoked_binaries::{CallableScripts, called_binaries};
+mod manager_prefix;
+pub mod node_test;
+pub mod nx_targets;
+mod path_tokens;
+use manager_prefix::{ManagerPrefix, package_manager_exec_binary, package_manager_prefix};
+pub use path_tokens::could_be_file_path;
+mod pnpm_flags;
+use pnpm_flags::skip_pnpm_flags;
+mod resolve;
+mod runner_packages;
+mod script_references;
+use runner_packages::collect_runner_package_flags;
+mod shell;
+mod shell_helpers;
+pub mod vite_plus;
+mod working_dir;
+mod workspace_selection;
+mod yarn_run;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "package.json scripts are deserialized as std HashMap"
+)]
+use std::collections::HashMap;
+use std::{path::Path, sync::Arc};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub use command_args::TscEmitOverride;
+#[cfg(test)]
+use command_args::extract_config_arg;
+pub use command_args::{IgnoredCommandEntries, script_externalizes_packages, script_program_files};
+use command_args::{command_path_args, wrapped_command_args};
+use command_wrappers::{
+    command_wrapper_child_index, command_wrapper_config_args, command_wrapper_location,
+    inline_commands, skip_command_wrappers,
+};
+pub use config_tasks::config_task_scripts;
+pub use file_target_tools::{file_target_tool_loaded_files, is_file_target_tool};
+pub use resolve::{
+    BinScanGuard, DependencyBinaries, all_dependency_names, build_bin_to_package_map,
+    credit_npm_aliases, project_bin_map, resolve_binary_to_packages,
+    resolve_known_dependency_binary,
+};
+pub use script_references::{referenced_package_scripts, referenced_workspace_scripts};
+use shell::is_builtin_command;
+pub use shell::{command_substitutions, split_shell_operators, split_unquoted_tokens};
+pub use working_dir::mentions_directory_change;
+pub use workspace_selection::WorkspacePackages;
+use workspace_selection::{PackageSelector, WorkspacePackage, relative_dir};
+
+/// Environment variable wrapper commands to strip before the actual binary.
+const ENV_WRAPPERS: &[&str] = &["cross-env", "dotenv", "env"];
+
+/// Node.js runners whose first non-flag argument is a file path, not a binary name.
+const NODE_RUNNERS: &[&str] = &["node", "ts-node", "tsx", "babel-node", "bun"];
+
+/// Return the file name of a binary path (`./node_modules/.bin/eslint` is `eslint`).
+fn tool_name(binary: &str) -> &str {
+    binary.rsplit('/').next().unwrap_or(binary)
+}
+
+/// Script multiplexer commands whose positional arguments are script names, not binaries.
+/// `concurrently "npm:dev"` and `run-p server worker` reference other package.json scripts.
+/// `concurrently` also takes full commands (`concurrently "tsx watch src/api.ts"`),
+/// see [`concurrently::concurrently_inline_commands`].
+const SCRIPT_MULTIPLEXERS: &[&str] = &[
+    "concurrently",
+    "npm-run-all",
+    "npm-run-all2",
+    "run-s",
+    "run-p",
+    "run-s2",
+    "run-p2",
+];
+
+/// pnpm commands and shorthands whose next token is not a dependency binary.
+const PNPM_BUILTIN_COMMANDS: &[&str] = &[
+    "add",
+    "audit",
+    "bin",
+    "catalog",
+    "ci",
+    "config",
+    "dedupe",
+    "deploy",
+    "env",
+    "exec",
+    "fetch",
+    "import",
+    "init",
+    "install",
+    "licenses",
+    "link",
+    "list",
+    "outdated",
+    "pack",
+    "patch",
+    "prune",
+    "publish",
+    "rebuild",
+    "remove",
+    "root",
+    "run",
+    "run-script",
+    "setup",
+    "start",
+    "stop",
+    "store",
+    "test",
+    "unlink",
+    "update",
+    "why",
+];
+
+/// npm config flags that take a value and select where a command runs or
+/// where npm reads its files (`npm run build -w web`).
+const NPM_LOCATION_VALUE_FLAGS: &[&str] = &[
+    "-w",
+    "--workspace",
+    "-C",
+    "--prefix",
+    "-L",
+    "--location",
+    "--userconfig",
+    "--globalconfig",
+    "--cache",
+    "--logs-dir",
+    "--pack-destination",
+];
+
+/// npm config flags that take a value and configure the registry, the
+/// network, or authentication (`npm run release --otp 123456`).
+const NPM_REGISTRY_VALUE_FLAGS: &[&str] = &[
+    "--registry",
+    "--reg",
+    "--replace-registry-host",
+    "--scope",
+    "--otp",
+    "--auth-type",
+    "--access",
+    "--ca",
+    "--cafile",
+    "--cert",
+    "--key",
+    "--proxy",
+    "--https-proxy",
+    "--noproxy",
+    "--local-address",
+    "--cidr",
+    "--user-agent",
+    "--maxsockets",
+    "--fetch-retries",
+    "--fetch-retry-factor",
+    "--fetch-retry-maxtimeout",
+    "--fetch-retry-mintimeout",
+    "--fetch-timeout",
+    "--cache-max",
+    "--cache-min",
+];
+
+/// npm config flags that take a value and select dependencies, versions, or
+/// platforms (`npm run build --omit dev`).
+const NPM_DEPENDENCY_VALUE_FLAGS: &[&str] = &[
+    "--tag",
+    "--before",
+    "--enjoy-by",
+    "--include",
+    "--omit",
+    "--only",
+    "--also",
+    "--install-strategy",
+    "--save-prefix",
+    "--lockfile-version",
+    "--depth",
+    "--cpu",
+    "--os",
+    "--libc",
+    "--package",
+];
+
+/// npm config flags that take a value and set how npm runs a command
+/// (`npm run test --node-options=--inspect`).
+const NPM_RUNTIME_VALUE_FLAGS: &[&str] = &[
+    "--node-options",
+    "--script-shell",
+    "--shell",
+    "-c",
+    "--call",
+    "--editor",
+    "--viewer",
+    "--umask",
+    "--which",
+];
+
+/// npm config flags that take a value and set the output, the audit, or the
+/// report format (`npm run lint --loglevel warn`).
+const NPM_OUTPUT_VALUE_FLAGS: &[&str] = &[
+    "--loglevel",
+    "--logs-max",
+    "--heading",
+    "--audit-level",
+    "--diff",
+    "--diff-dst-prefix",
+    "--diff-src-prefix",
+    "--diff-unified",
+    "--sbom-format",
+    "--sbom-type",
+    "--searchexclude",
+    "--searchlimit",
+    "--searchopts",
+    "--searchstaleness",
+    "--expect-result-count",
+];
+
+/// npm config flags that take a value and set version, publish, or `npm
+/// init` details (`npm run release --preid beta`).
+const NPM_PUBLISH_VALUE_FLAGS: &[&str] = &[
+    "-m",
+    "--message",
+    "--preid",
+    "--tag-version-prefix",
+    "--git",
+    "--provenance-file",
+    "--init-author-email",
+    "--init-author-name",
+    "--init-author-url",
+    "--init-license",
+    "--init-module",
+    "--init-version",
+];
+
+/// Every group of npm config flags that take a value as the next argument.
+/// npm consumes the flag and the value. The groups follow the npm config
+/// definitions: each definition whose type does not accept a boolean. npm
+/// parses an unknown flag as a boolean, so `npm run lint --fix src/a.ts`
+/// forwards `src/a.ts`.
+const NPM_CONFIG_VALUE_FLAG_GROUPS: &[&[&str]] = &[
+    NPM_LOCATION_VALUE_FLAGS,
+    NPM_REGISTRY_VALUE_FLAGS,
+    NPM_DEPENDENCY_VALUE_FLAGS,
+    NPM_RUNTIME_VALUE_FLAGS,
+    NPM_OUTPUT_VALUE_FLAGS,
+    NPM_PUBLISH_VALUE_FLAGS,
+];
+
+/// Whether npm reads the next argument as the value of `flag`.
+fn npm_flag_takes_value(flag: &str) -> bool {
+    NPM_CONFIG_VALUE_FLAG_GROUPS
+        .iter()
+        .any(|group| group.contains(&flag))
+}
+
+/// yarn `workspaces foreach` flags without a value
+/// (`yarn workspaces foreach -A run lint`). `--since` takes a value only in
+/// the `--since=<ref>` form.
+const YARN_FOREACH_BOOLEAN_FLAGS: &[&str] = &[
+    "-A",
+    "--all",
+    "-R",
+    "--recursive",
+    "-W",
+    "--worktree",
+    "-v",
+    "--verbose",
+    "-p",
+    "--parallel",
+    "-i",
+    "--interlaced",
+    "-t",
+    "--topological",
+    "--topological-dev",
+    "--no-private",
+    "-n",
+    "--dry-run",
+    "--since",
+];
+
+/// yarn `workspaces foreach` flags that take a value.
+const YARN_FOREACH_VALUE_FLAGS: &[&str] = &["-j", "--jobs", "--include", "--exclude", "--from"];
+
+/// Monorepo task runners. Their positional arguments are task names, and
+/// the arguments after `--` go to the task scripts of other workspace
+/// packages (`turbo run lint -- src/a.ts`), so no argument is an entry
+/// point here.
+const TASK_RUNNERS: &[&str] = &["turbo", "nx", "lerna"];
+
+/// Package manager subcommands that never name a package.json script, even when
+/// a script with the same name exists. `yarn install` runs the installer, not a
+/// script called `install`.
+const PACKAGE_MANAGER_BUILTIN_COMMANDS: &[&str] = &[
+    "add",
+    "audit",
+    "bin",
+    "cache",
+    "config",
+    "create",
+    "dedupe",
+    "dlx",
+    "exec",
+    "global",
+    "import",
+    "info",
+    "init",
+    "install",
+    "link",
+    "list",
+    "login",
+    "logout",
+    "ls",
+    "node",
+    "outdated",
+    "pack",
+    "patch",
+    "publish",
+    "remove",
+    "run",
+    "run-script",
+    "set",
+    "unlink",
+    "up",
+    "upgrade",
+    "version",
+    "why",
+    "workspace",
+    "workspaces",
+];
+
+/// Maximum depth of `npm run <script>` indirection that is followed. Guards
+/// against pathological nesting on top of the cycle guard.
+pub const MAX_SCRIPT_INDIRECTION_DEPTH: usize = 8;
+
+/// Maximum number of script bodies expanded while analyzing a single command.
+/// The depth limit bounds one path; this bounds the total fan-out when many
+/// scripts call each other with arguments.
+pub const MAX_SCRIPT_EXPANSIONS: usize = 64;
+
+/// Maximum nesting of `$(...)` and backtick command substitutions that is
+/// parsed. Guards the recursion against pathological input.
+pub const MAX_SUBSTITUTION_DEPTH: usize = 8;
+
+/// A script body in the catalog, plus whether its file arguments are relative
+/// to the root the analysis resolves paths against.
+#[derive(Debug, Clone)]
+struct CatalogBody {
+    body: String,
+    /// `false` for a body merged from another workspace package: its positional
+    /// file arguments are relative to that package, not to the analysis root.
+    local: bool,
+}
+
+/// Script names declared by a project, with the bodies that a package manager
+/// invocation such as `npm run lint -- --format gha` resolves to.
+#[derive(Debug, Default, Clone)]
+pub struct ScriptCatalog {
+    /// `None` without scripts. Shared, because the commands after each `cd`
+    /// have a catalog of their own.
+    declared: Option<Arc<DeclaredScripts>>,
+    /// The workspace packages of the project, so that a command that selects
+    /// a package by name resolves its file arguments in that package.
+    workspaces: Option<Arc<WorkspacePackages>>,
+    /// The directory of the commands that this catalog resolves, relative to
+    /// the project root: the directory of a package, or the one that a `cd`
+    /// enters. Paths and package selections are relative to it.
+    base_dir: String,
+    /// The directory of the package that declares the scripts, relative to
+    /// `base_dir`. Empty when it is `base_dir`.
+    scripts_dir: String,
+    /// The directory in which the commands run, for the shell helpers they name.
+    helper_base: shell_helpers::HelperBase,
+    /// Whether each command resolves as if the script had no `cd`.
+    ignores_cd: bool,
+    /// What the commands of this catalog and its clones may still expand.
+    expansion_budget: ExpansionBudget,
+}
+
+/// The scripts that a [`ScriptCatalog`] declares.
+///
+/// A name whose body is ambiguous (declared by several packages with different
+/// bodies) keeps its name but permanently loses its body, so the indirection is
+/// not followed and nothing is credited from the wrong package. Ambiguity is
+/// sticky: a later package re-declaring one of the conflicting bodies does not
+/// restore it.
+#[derive(Debug, Default, Clone)]
+struct DeclaredScripts {
+    names: FxHashSet<String>,
+    bodies: FxHashMap<String, CatalogBody>,
+    ambiguous: FxHashSet<String>,
+}
+
+impl ScriptCatalog {
+    /// A catalog without scripts: no script call resolves.
+    #[cfg(test)]
+    pub const EMPTY: &'static Self = &Self {
+        declared: None,
+        workspaces: None,
+        base_dir: String::new(),
+        scripts_dir: String::new(),
+        helper_base: shell_helpers::HelperBase::Package,
+        ignores_cd: false,
+        expansion_budget: ExpansionBudget::NONE,
+    };
+
+    /// Attach the workspace packages of the project. `package_dir` is the
+    /// directory of the package whose commands the catalog resolves,
+    /// relative to the project root (empty for the root package).
+    #[must_use]
+    pub fn with_workspaces(
+        mut self,
+        workspaces: Arc<WorkspacePackages>,
+        package_dir: &str,
+    ) -> Self {
+        self.workspaces = Some(workspaces);
+        package_dir.trim_matches('/').clone_into(&mut self.base_dir);
+        self
+    }
+
+    /// The workspace packages that `selectors` select for a command of this
+    /// catalog's package. Empty without workspace packages.
+    fn selected_packages(&self, selectors: &[PackageSelector]) -> Vec<&WorkspacePackage> {
+        self.workspaces
+            .as_deref()
+            .map(|workspaces| workspaces.select(selectors, &self.base_dir))
+            .unwrap_or_default()
+    }
+
+    /// The workspace packages in which a command at `location` runs: the
+    /// selected packages, or the package in the directory. `None` for a
+    /// location that selects no workspace package.
+    fn location_packages(&self, location: &RunLocation) -> Option<Vec<&WorkspacePackage>> {
+        match location {
+            RunLocation::Packages(selectors) => Some(self.selected_packages(selectors)),
+            RunLocation::Directory(dir) => {
+                Some(self.selected_packages(&[PackageSelector::directory(dir)]))
+            }
+            RunLocation::Here | RunLocation::OtherPackages => None,
+        }
+    }
+
+    /// The location of a script call. A directory that holds a workspace
+    /// package selects that package, so that `pnpm -C packages/web run gen`
+    /// runs the `gen` script of that package.
+    fn script_call_location(&self, location: RunLocation) -> RunLocation {
+        if let RunLocation::Directory(dir) = &location {
+            let selector = PackageSelector::directory(dir);
+            if !self
+                .selected_packages(std::slice::from_ref(&selector))
+                .is_empty()
+            {
+                return RunLocation::Packages(vec![selector]);
+            }
+        }
+        location
+    }
+
+    /// The directory of a selected package, relative to the commands of this
+    /// catalog.
+    fn relative_package_dir(&self, package: &WorkspacePackage) -> String {
+        relative_dir(&self.base_dir, package.dir())
+    }
+
+    /// The catalog of the package in which a script command of a
+    /// [`DeclaredScriptCall::InPackages`] call runs.
+    #[must_use]
+    pub fn for_package_command(&self, command: &PackageScriptCommand) -> Self {
+        self.workspaces
+            .as_deref()
+            .and_then(|workspaces| workspaces.find_dir(&command.package_dir))
+            .map_or_else(Self::default, |package| self.package_catalog(package))
+    }
+
+    /// The catalog of a selected workspace package: its own scripts, with the
+    /// same workspace packages.
+    fn package_catalog(&self, package: &WorkspacePackage) -> Self {
+        let mut catalog = Self::from_scripts(package.scripts());
+        catalog.expansion_budget = self.expansion_budget.clone();
+        catalog.ignores_cd = self.ignores_cd;
+        match &self.workspaces {
+            Some(workspaces) => catalog.with_workspaces(Arc::clone(workspaces), package.dir()),
+            None => catalog,
+        }
+    }
+
+    /// Whether `name` is a script that a command at `location` calls. For a
+    /// selection of workspace packages, or the directory of one, the scripts
+    /// of those packages decide. Otherwise, and when the location matches no
+    /// known package, the scripts of this catalog decide.
+    fn declares_script_at(&self, name: &str, location: &RunLocation) -> bool {
+        if let Some(packages) = self.location_packages(location)
+            && !packages.is_empty()
+        {
+            return packages
+                .iter()
+                .any(|package| package.scripts().contains_key(name));
+        }
+        self.contains(name)
+    }
+
+    /// Build a catalog from one package's `scripts` map.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "API matches serde-deserialized HashMap from package.json"
+    )]
+    pub fn from_scripts(scripts: &HashMap<String, String>) -> Self {
+        let mut catalog = Self::default();
+        catalog.merge_scripts(scripts);
+        catalog
+    }
+
+    /// Build a catalog whose names come from `all` but whose bodies are limited
+    /// to `analyzed`.
+    ///
+    /// Production runs analyze only production-relevant scripts. Names and
+    /// bodies must be filtered separately: a package manager resolves
+    /// `pnpm <name>` to the declared script and never to a same-named binary,
+    /// so dropping a filtered script's name would credit a dependency that
+    /// shares the name. The body of a filtered script must stay unreachable, so
+    /// argument-bearing indirection cannot enter a script the filter skipped.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "API matches serde-deserialized HashMap from package.json"
+    )]
+    pub fn from_scripts_with_bodies(
+        all: &HashMap<String, String>,
+        analyzed: &HashMap<String, String>,
+    ) -> Self {
+        let mut catalog = Self::from_scripts(analyzed);
+        catalog.declared_mut().names.extend(all.keys().cloned());
+        catalog
+    }
+
+    /// Fold the analyzed package's own `scripts` map into the catalog.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "API matches serde-deserialized HashMap from package.json"
+    )]
+    pub fn merge_scripts(&mut self, scripts: &HashMap<String, String>) {
+        self.merge(scripts, true);
+    }
+
+    /// Fold another workspace package's `scripts` map into the catalog. Bodies
+    /// merged this way still credit dependencies, but their file arguments are
+    /// dropped because they are relative to that package's own root.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "API matches serde-deserialized HashMap from package.json"
+    )]
+    pub fn merge_workspace_scripts(&mut self, scripts: &HashMap<String, String>) {
+        self.merge(scripts, false);
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "API matches serde-deserialized HashMap from package.json"
+    )]
+    fn merge(&mut self, scripts: &HashMap<String, String>, local: bool) {
+        if scripts.is_empty() {
+            return;
+        }
+        let declared = self.declared_mut();
+        for (name, body) in scripts {
+            declared.names.insert(name.clone());
+            if declared.ambiguous.contains(name) {
+                continue;
+            }
+            match declared.bodies.get_mut(name) {
+                Some(existing) if existing.body == *body => {
+                    existing.local = existing.local || local;
+                }
+                Some(_) => {
+                    declared.bodies.remove(name);
+                    declared.ambiguous.insert(name.clone());
+                }
+                None => {
+                    declared.bodies.insert(
+                        name.clone(),
+                        CatalogBody {
+                            body: body.clone(),
+                            local,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn declared_mut(&mut self) -> &mut DeclaredScripts {
+        Arc::make_mut(self.declared.get_or_insert_default())
+    }
+
+    /// Whether a script with this name is declared anywhere in the project.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.declared
+            .as_ref()
+            .is_some_and(|declared| declared.names.contains(name))
+    }
+
+    fn body(&self, name: &str) -> Option<&CatalogBody> {
+        let declared = self.declared.as_ref()?;
+        if declared.ambiguous.contains(name) {
+            return None;
+        }
+        declared.bodies.get(name)
+    }
+}
+
+struct ScriptCommandContext<'a> {
+    declared_packages: &'a FxHashSet<String>,
+    scripts: &'a ScriptCatalog,
+    ignored: IgnoredCommandEntries<'a>,
+}
+
+/// Where the real command starts once the package manager prefix is consumed.
+enum PackageManagerTarget {
+    /// A binary invocation starting at this token index, and where it runs.
+    Binary(usize, RunLocation),
+    /// A package.json script invocation. The script body is re-scanned with the
+    /// call-site arguments at the `forwarded` token indices appended, which is
+    /// what the package manager itself does.
+    Script {
+        name: String,
+        forwarded: Vec<usize>,
+        location: RunLocation,
+    },
+}
+
+/// Where a package-manager command runs, relative to the package whose
+/// script or CI step contains the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunLocation {
+    /// The same package: file arguments resolve against it.
+    Here,
+    /// A directory relative to that package
+    /// (`pnpm -C docs exec tsx scripts/a.ts`). File arguments resolve
+    /// against the directory.
+    Directory(String),
+    /// Workspace packages selected by name, by directory, or all of them
+    /// (`yarn workspace web node scripts/a.ts`, `pnpm -r exec tsx
+    /// scripts/a.ts`). File arguments resolve against the directory of each
+    /// selected package.
+    Packages(Vec<PackageSelector>),
+    /// Workspace packages that this module does not resolve, such as a
+    /// directory inside each selected package or
+    /// `yarn workspaces foreach --since`. No file argument is an entry
+    /// point of the calling package.
+    OtherPackages,
+}
+
+impl RunLocation {
+    /// Record a flag that selects every workspace package. A named
+    /// selection narrows it (`pnpm -r --filter web`).
+    fn select_all_packages(&mut self) {
+        self.select_package(PackageSelector::all());
+    }
+
+    /// Record a selection of workspace packages that this module does not
+    /// resolve.
+    fn select_unresolved_packages(&mut self) {
+        *self = Self::OtherPackages;
+    }
+
+    /// Record a flag that selects workspace packages by name or directory.
+    fn select_package(&mut self, selector: PackageSelector) {
+        match self {
+            Self::Packages(selectors) => selectors.push(selector),
+            _ => *self = Self::Packages(vec![selector]),
+        }
+    }
+
+    /// Record a flag that selects a directory. A package selection wins.
+    fn select_directory(&mut self, dir: &str) {
+        if *self == Self::Here {
+            *self = Self::Directory(strip_surrounding_quotes(dir).to_string());
+        }
+    }
+
+    /// The location of a command that `self` runs through a command wrapper.
+    fn nest(self, inner: Self) -> Self {
+        match (self, inner) {
+            // A directory inside each selected package is not resolved.
+            (Self::OtherPackages, _)
+            | (_, Self::OtherPackages)
+            | (Self::Packages(_), Self::Directory(_)) => Self::OtherPackages,
+            (Self::Here, inner) => inner,
+            (outer, Self::Here) => outer,
+            (Self::Directory(outer), Self::Directory(inner)) => {
+                Self::Directory(rebase_path(&outer, &inner))
+            }
+            // A package selection names packages of the whole workspace.
+            (_, Self::Packages(selectors)) => Self::Packages(selectors),
+        }
+    }
+
+    /// The directories, relative to the package of `catalog`, that file
+    /// arguments resolve against. `None` means the calling package itself,
+    /// and an empty list means that no file argument is a file of a known
+    /// package.
+    fn base_dirs(&self, catalog: &ScriptCatalog) -> Option<Vec<String>> {
+        match self {
+            Self::Here => None,
+            Self::Directory(dir) => Some(vec![dir.clone()]),
+            Self::Packages(selectors) => Some(
+                catalog
+                    .selected_packages(selectors)
+                    .into_iter()
+                    .map(|package| catalog.relative_package_dir(package))
+                    .collect(),
+            ),
+            Self::OtherPackages => Some(Vec::new()),
+        }
+    }
+
+    /// Resolve every path against each directory that the command runs in.
+    fn resolve_all(&self, paths: Vec<String>, catalog: &ScriptCatalog) -> Vec<String> {
+        match self.base_dirs(catalog) {
+            None => paths,
+            Some(dirs) => rebase_all(&dirs, &paths),
+        }
+    }
+
+    /// Resolve relative `node_modules/.bin` paths against each directory that
+    /// the command runs in. When the location selects unresolved packages
+    /// (`OtherPackages`), keep the paths unchanged so `bin_map` still resolves
+    /// them.
+    fn resolve_bin_paths(&self, paths: Vec<String>, catalog: &ScriptCatalog) -> Vec<String> {
+        match self.base_dirs(catalog) {
+            Some(dirs) if !dirs.is_empty() => rebase_all_bin_paths(&dirs, &paths),
+            _ => paths,
+        }
+    }
+}
+
+/// Join every path to every directory.
+fn rebase_all(dirs: &[String], paths: &[String]) -> Vec<String> {
+    dirs.iter()
+        .flat_map(|dir| paths.iter().map(|path| rebase_path(dir, path)))
+        .collect()
+}
+
+/// Join every relative `node_modules/.bin` path to every directory.
+fn rebase_all_bin_paths(dirs: &[String], paths: &[String]) -> Vec<String> {
+    dirs.iter()
+        .flat_map(|dir| {
+            paths
+                .iter()
+                .map(|path| bin_paths::rebase_bin_path(dir, path))
+        })
+        .collect()
+}
+
+/// Join a path argument to the directory a command runs in
+/// (`packages/web` and `./src/a.ts` give `packages/web/src/a.ts`).
+#[must_use]
+pub fn rebase_path(dir: &str, path: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    let path = path.trim_start_matches("./");
+    match dir.trim_start_matches("./") {
+        "" | "." => path.to_string(),
+        _ => format!("{dir}/{path}"),
+    }
+}
+
+/// The command that a command segment invokes, after environment,
+/// package-manager, and wrapper prefixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvokedCommand {
+    /// The token index of the command.
+    pub index: usize,
+    /// The directories the command runs in, relative to the calling package,
+    /// or `None` for the calling package itself.
+    base_dirs: Option<Vec<String>>,
+}
+
+impl InvokedCommand {
+    /// Return a file argument of the command relative to the calling
+    /// package, once for each directory that the command runs in. The list
+    /// is empty when the command runs in workspace packages that no name
+    /// selects (`pnpm -r eslint src/a.ts`).
+    #[must_use]
+    pub fn file_refs(&self, path: &str) -> Vec<String> {
+        match &self.base_dirs {
+            None => vec![path.to_string()],
+            Some(dirs) => dirs.iter().map(|dir| rebase_path(dir, path)).collect(),
+        }
+    }
+
+    /// The directories the command runs in, relative to the calling package.
+    #[must_use]
+    pub fn run_dirs(&self) -> Vec<String> {
+        self.file_refs("")
+    }
+
+    /// Whether no file argument of the command is a file of the calling
+    /// package or of a known workspace package.
+    #[must_use]
+    pub fn runs_in_other_packages(&self) -> bool {
+        self.base_dirs.as_ref().is_some_and(Vec::is_empty)
+    }
+}
+
+/// Result of analyzing all package.json scripts.
+#[derive(Debug, Default)]
+pub struct ScriptAnalysis {
+    /// Package names used as binaries in scripts (mapped from binary → package name).
+    pub used_packages: FxHashSet<String>,
+    /// Config file paths extracted from `--config` / `-c` arguments.
+    pub config_files: Vec<String>,
+    /// The same config file paths, each with the binary that received it.
+    /// A plugin reads a config file only when its own binary received it.
+    pub binary_config_files: Vec<BinaryConfigFile>,
+    /// File paths extracted as positional arguments (entry point candidates).
+    pub entry_files: Vec<String>,
+    /// The subset of `entry_files` that a built-in test runner runs as tests
+    /// (`node --test`, `bun test`, `deno test`). These are test entry points.
+    pub test_entry_files: Vec<String>,
+    /// The subset of `entry_files` that a script runtime runs as modules
+    /// (`node scripts/build`). Such a file argument can name a directory
+    /// with an index file.
+    pub module_entry_files: Vec<String>,
+}
+
+impl ScriptAnalysis {
+    /// Drop repeated config and entry paths, keeping first-seen order.
+    fn dedupe_paths(&mut self) {
+        retain_first_seen(&mut self.config_files);
+        retain_first_seen(&mut self.binary_config_files);
+        retain_first_seen(&mut self.entry_files);
+        retain_first_seen(&mut self.test_entry_files);
+        retain_first_seen(&mut self.module_entry_files);
+    }
+}
+
+/// A config file argument and the binary that received it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BinaryConfigFile {
+    pub binary: String,
+    pub path: String,
+    pub tsc_emit_override: TscEmitOverride,
+}
+
+fn retain_first_seen<T: Clone + Eq + std::hash::Hash>(values: &mut Vec<T>) {
+    let mut seen: FxHashSet<T> = FxHashSet::default();
+    values.retain(|value| seen.insert(value.clone()));
+}
+
+/// A parsed command segment from a script value.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ScriptCommand {
+    /// The binary/command name (e.g., "webpack", "eslint", "tsc").
+    pub binary: String,
+    /// Config file arguments (from `--config`, `-c`).
+    pub config_args: Vec<String>,
+    /// File path arguments (positional args that look like file paths).
+    pub file_args: Vec<String>,
+    /// Command receiving `file_args` and `config_args` (after wrappers or `vp`).
+    pub file_args_command: String,
+    /// Packages named through a flag value.
+    pub flag_packages: Vec<String>,
+    /// `node_modules/.bin/<name>` paths passed in arguments or inline `sh -c`.
+    bin_path_args: Vec<String>,
+    /// A package whose CLI subcommand runs the production application.
+    pub production_runtime_host: Option<&'static str>,
+    /// Subset of `file_args` run as tests (`node --test`, `bun test`, `deno test`).
+    pub test_file_args: Vec<String>,
+    /// Whether `file_args_command` runs `file_args` as modules (`node scripts/build`).
+    pub runs_modules: bool,
+    pub tsc_emit_override: TscEmitOverride,
+    /// The directories in which the command runs, relative to the package of
+    /// the script. The path arguments hold one group of equal size for each.
+    run_dirs: Vec<String>,
+}
+
+impl ScriptCommand {
+    /// Return the file arguments that become entry points: none when
+    /// `ignored` lists the command that receives them.
+    #[must_use]
+    pub fn entry_files(&self, ignored: IgnoredCommandEntries<'_>) -> &[String] {
+        if ignored.contains(&self.file_args_command) {
+            &[]
+        } else {
+            &self.file_args
+        }
+    }
+
+    /// Return the test file arguments that become test entry points: none
+    /// when `ignored` lists the command that receives them.
+    #[must_use]
+    pub fn test_entry_files(&self, ignored: IgnoredCommandEntries<'_>) -> &[String] {
+        if ignored.contains(&self.file_args_command) {
+            &[]
+        } else {
+            &self.test_file_args
+        }
+    }
+
+    /// Apply `map` to every path argument of the command.
+    fn map_paths(&mut self, map: impl Fn(Vec<String>) -> Vec<String>) {
+        self.config_args = map(std::mem::take(&mut self.config_args));
+        self.file_args = map(std::mem::take(&mut self.file_args));
+        self.test_file_args = map(std::mem::take(&mut self.test_file_args));
+        self.run_dirs = map(std::mem::take(&mut self.run_dirs));
+    }
+
+    /// Apply `map` to every `node_modules/.bin` path argument of the command.
+    fn map_bin_paths(&mut self, map: impl Fn(Vec<String>) -> Vec<String>) {
+        self.bin_path_args = map(std::mem::take(&mut self.bin_path_args));
+    }
+}
+
+/// Filter scripts to only production-relevant ones (start, build, and their pre/post hooks).
+///
+/// In production mode, dev/test/lint scripts are excluded since they only affect
+/// devDependency usage, not the production dependency graph.
+#[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "API matches serde-deserialized HashMap from package.json"
+)]
+pub fn filter_production_scripts(scripts: &HashMap<String, String>) -> HashMap<String, String> {
+    scripts
+        .iter()
+        .filter(|(name, _)| is_production_script(name))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Runtime hosts reached from production startup scripts, including local
+/// script indirection and environment/package-manager wrappers.
+pub fn production_runtime_hosts(pkg: &fallow_config::PackageJson) -> FxHashSet<String> {
+    let Some(scripts) = &pkg.scripts else {
+        return FxHashSet::default();
+    };
+    let catalog = ScriptCatalog::from_scripts(scripts);
+    let declared = pkg.all_dependency_names();
+    let mut queue: Vec<String> = scripts
+        .keys()
+        .filter(|name| {
+            let name = name.split(':').next().unwrap_or(name);
+            let base = name
+                .strip_prefix("pre")
+                .or_else(|| name.strip_prefix("post"))
+                .unwrap_or(name);
+            matches!(base, "start" | "serve")
+        })
+        .cloned()
+        .collect();
+    let mut visited = FxHashSet::default();
+    let mut hosts = FxHashSet::default();
+    while let Some(name) = queue.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let Some(script) = scripts.get(&name) else {
+            continue;
+        };
+        queue.extend(referenced_package_scripts(script, &catalog));
+        hosts.extend(
+            parse_script_with_catalog(script, &catalog)
+                .into_iter()
+                .filter_map(|command| command.production_runtime_host)
+                .filter(|package| declared.iter().any(|name| name == package))
+                .map(str::to_string),
+        );
+    }
+    hosts
+}
+
+/// Check if a script name is production-relevant.
+///
+/// Production scripts: `start`, `build`, `serve`, `preview`, `prepare`, `prepublishOnly`,
+/// and their `pre`/`post` lifecycle hooks, plus namespaced variants like `build:prod`.
+pub fn is_production_script(name: &str) -> bool {
+    let root_name = name.split(':').next().unwrap_or(name);
+
+    if matches!(
+        root_name,
+        "start" | "build" | "serve" | "preview" | "prepare" | "prepublishOnly" | "postinstall"
+    ) {
+        return true;
+    }
+
+    let base = root_name
+        .strip_prefix("pre")
+        .or_else(|| root_name.strip_prefix("post"));
+
+    base.is_some_and(|base| matches!(base, "start" | "build" | "serve" | "install"))
+}
+
+/// Analyze scripts with dependency context and the project-wide script catalog.
+#[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "API matches serde-deserialized HashMap from package.json"
+)]
+pub fn analyze_scripts_with_dependency_context(
+    scripts: &HashMap<String, String>,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    declared_packages: &FxHashSet<String>,
+    catalog: &ScriptCatalog,
+    ignored: IgnoredCommandEntries<'_>,
+) -> ScriptAnalysis {
+    analyze_commands_with_context(
+        scripts.values(),
+        root,
+        bin_map,
+        declared_packages,
+        catalog,
+        ignored,
+    )
+}
+
+/// Analyze arbitrary shell commands with dependency and script-catalog context.
+///
+/// A command that invokes a declared script through a package manager
+/// (`npm run lint -- --format gha`) is resolved to that script's body with the
+/// call-site arguments appended, so binaries and flag values behind the
+/// indirection are credited. The file arguments of a command that `ignored`
+/// lists are not entry files. A command that runs a project-local shell helper
+/// (`bash scripts/build.sh`) also analyzes the commands of that helper.
+#[must_use]
+pub fn analyze_commands_with_context<'a, I>(
+    commands: I,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    declared_packages: &FxHashSet<String>,
+    catalog: &ScriptCatalog,
+    ignored: IgnoredCommandEntries<'_>,
+) -> ScriptAnalysis
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut result = ScriptAnalysis::default();
+    let context = ScriptCommandContext {
+        declared_packages,
+        scripts: catalog,
+        ignored,
+    };
+
+    shell_helpers::accumulate_commands(commands, root, bin_map, &context, &mut result);
+
+    result.dedupe_paths();
+    result
+}
+
+/// Analyze a single shell command string into used packages, config files, and
+/// entry files.
+///
+/// Shares the exact binary-to-package mapping, builtin filtering, node-runner
+/// handling, and config/file argument extraction used for package.json scripts.
+/// Lets non-script command sources (e.g. a Playwright `webServer.command`) credit
+/// invoked binaries as referenced dependencies and seed local file arguments as
+/// entry/setup files identically to how the same command would behave in a script.
+#[must_use]
+pub fn analyze_command(
+    command: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+) -> ScriptAnalysis {
+    let mut result = ScriptAnalysis::default();
+    accumulate_command(command, root, bin_map, &mut result);
+    result.dedupe_paths();
+    result
+}
+
+/// Parsed commands plus `node_modules/.bin/<name>` paths from segments that
+/// produced no runnable command.
+#[derive(Default)]
+struct ParsedScript {
+    commands: Vec<ScriptCommand>,
+    extra_bin_paths: Vec<String>,
+}
+
+/// Parse one command string and fold its binaries, config args, and file args
+/// into `result`. [`analyze_command`] calls it for a single command.
+fn accumulate_command(
+    command: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    result: &mut ScriptAnalysis,
+) {
+    let mut parsed = ParsedScript::default();
+    let catalog = ScriptCatalog::default();
+    let mut state = ScriptExpansion::new(&catalog.expansion_budget);
+    parse_script_internal(
+        command,
+        &default_advance_package_manager,
+        &catalog,
+        &mut state,
+        &mut parsed,
+    );
+    accumulate_parsed_commands(
+        command,
+        root,
+        bin_map,
+        parsed,
+        IgnoredCommandEntries::NONE,
+        result,
+    );
+}
+
+fn accumulate_parsed_commands(
+    command: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    parsed: ParsedScript,
+    ignored: IgnoredCommandEntries<'_>,
+    result: &mut ScriptAnalysis,
+) {
+    for wrapper in ENV_WRAPPERS {
+        if command.split_whitespace().any(|token| token == *wrapper) && !is_builtin_command(wrapper)
+        {
+            result
+                .used_packages
+                .extend(resolve_binary_to_packages(wrapper, root, bin_map));
+        }
+    }
+
+    for bin_path in &parsed.extra_bin_paths {
+        result
+            .used_packages
+            .extend(resolve_binary_to_packages(bin_path, root, bin_map));
+    }
+
+    for cmd in parsed.commands {
+        if !cmd.binary.is_empty()
+            && !is_builtin_command(&cmd.binary)
+            && !matches!(cmd.binary.as_str(), "node" | "bun")
+        {
+            result
+                .used_packages
+                .extend(resolve_binary_to_packages(&cmd.binary, root, bin_map));
+        }
+        for bin_path in &cmd.bin_path_args {
+            result
+                .used_packages
+                .extend(resolve_binary_to_packages(bin_path, root, bin_map));
+        }
+
+        bin_paths::extend_non_package_entries(
+            &mut result.test_entry_files,
+            cmd.test_entry_files(ignored),
+        );
+        if cmd.runs_modules {
+            bin_paths::extend_non_package_entries(
+                &mut result.module_entry_files,
+                cmd.entry_files(ignored),
+            );
+        }
+        bin_paths::extend_non_package_entries(&mut result.entry_files, cmd.entry_files(ignored));
+        flag_credits::credit_used_packages(&cmd, root, &mut result.used_packages);
+        if cmd.tsc_emit_override == TscEmitOverride::ImplicitNoEmit {
+            let projects = cmd.run_dirs.iter().map(|dir| BinaryConfigFile {
+                binary: cmd.file_args_command.clone(),
+                path: rebase_path(dir, "tsconfig.json"),
+                tsc_emit_override: TscEmitOverride::NoEmit,
+            });
+            result.binary_config_files.extend(projects);
+        }
+        result
+            .binary_config_files
+            .extend(cmd.config_args.iter().map(|path| BinaryConfigFile {
+                binary: cmd.file_args_command.clone(),
+                path: path.clone(),
+                tsc_emit_override: cmd.tsc_emit_override,
+            }));
+        result.config_files.extend(cmd.config_args);
+    }
+}
+
+/// Whether `cmd` is a shell builtin or a core shell utility rather than a
+/// command that a package provides.
+#[must_use]
+pub fn is_shell_builtin(cmd: &str) -> bool {
+    is_builtin_command(cmd)
+}
+
+/// The binary names that the `bin` field of `pkg` declares.
+#[must_use]
+pub fn package_bin_names(pkg: &fallow_config::PackageJson) -> Vec<String> {
+    let (Some(name), Some(bin)) = (pkg.name.as_deref(), pkg.bin.as_ref()) else {
+        return Vec::new();
+    };
+    resolve::bin_names(name, bin)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse a single script value into one or more commands.
+///
+/// Splits on shell operators (`&&`, `||`, `;`, `|`, `&`) and parses each segment.
+#[must_use]
+pub fn parse_script(script: &str) -> Vec<ScriptCommand> {
+    parse_script_with_catalog(script, &ScriptCatalog::default())
+}
+
+fn default_advance_package_manager(
+    tokens: &[&str],
+    idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<PackageManagerTarget> {
+    bun_file_runner_target(tokens, idx, catalog)
+        .or_else(|| script_invocation_target(tokens, idx, catalog))
+        .or_else(|| {
+            package_manager_exec_binary(tokens, idx)
+                .map(|(binary_idx, location)| PackageManagerTarget::Binary(binary_idx, location))
+        })
+        .or_else(|| {
+            shell::advance_past_package_manager(tokens, idx)
+                .map(|binary_idx| PackageManagerTarget::Binary(binary_idx, RunLocation::Here))
+        })
+}
+
+/// Parse a single script value into one or more commands, and resolve a call
+/// of a script that `catalog` declares.
+///
+/// `npm run lint -- src/a.ts` with the script `lint: eslint` parses as
+/// `eslint src/a.ts`, which is what the package manager runs. So the rules for
+/// formatter and linter targets and for `ignoreCommandEntries` apply to the
+/// command behind the script name.
+#[must_use]
+pub fn parse_script_with_catalog(script: &str, catalog: &ScriptCatalog) -> Vec<ScriptCommand> {
+    let mut parsed = ParsedScript::default();
+    let mut state = ScriptExpansion::new(&catalog.expansion_budget);
+    parse_script_internal(
+        script,
+        &default_advance_package_manager,
+        catalog,
+        &mut state,
+        &mut parsed,
+    );
+    parsed.commands
+}
+
+fn parse_script_with_context(
+    script: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    context: &ScriptCommandContext<'_>,
+) -> ParsedScript {
+    let mut parsed = ParsedScript::default();
+    let mut state = ScriptExpansion::new(&context.scripts.expansion_budget);
+    parse_script_internal(
+        script,
+        &|tokens, idx, catalog| {
+            advance_past_package_manager_with_context(tokens, idx, root, bin_map, context, catalog)
+        },
+        context.scripts,
+        &mut state,
+        &mut parsed,
+    );
+    parsed
+}
+
+fn parse_script_internal(
+    script: &str,
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+    state: &mut ScriptExpansion,
+    out: &mut ParsedScript,
+) {
+    let is_plain_list = catalog.read_plain_list(script, |command, dir_catalog| {
+        working_dir::parse_in_dir(&command.dir, catalog, out, |out| {
+            parse_segment(
+                command.text,
+                advance_package_manager,
+                dir_catalog,
+                state,
+                out,
+            );
+        });
+    });
+    if is_plain_list {
+        return;
+    }
+    let catalog = &catalog.within(script);
+    for segment in shell::split_shell_operators(script) {
+        parse_segment(segment, advance_package_manager, catalog, state, out);
+    }
+    if state.substitution_depth >= MAX_SUBSTITUTION_DEPTH {
+        return;
+    }
+    for body in shell::command_substitutions(script) {
+        state.substitution_depth += 1;
+        parse_script_internal(body, advance_package_manager, catalog, state, out);
+        state.substitution_depth -= 1;
+    }
+}
+
+fn parse_segment(
+    segment: &str,
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+    state: &mut ScriptExpansion,
+    out: &mut ParsedScript,
+) {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return;
+    }
+    for outcome in parse_command_segment(segment, advance_package_manager, catalog) {
+        match outcome {
+            SegmentOutcome::Command(mut cmd) => {
+                if !state.local_paths {
+                    cmd.config_args.clear();
+                    cmd.file_args.clear();
+                    cmd.test_file_args.clear();
+                }
+                out.commands.push(cmd);
+            }
+            SegmentOutcome::BinPaths(paths) => out.extra_bin_paths.extend(paths),
+            SegmentOutcome::ScriptCall {
+                name,
+                extra_args,
+                fallback_bin_paths,
+                location: RunLocation::Packages(selectors),
+            } => {
+                expand_workspace_script_call(
+                    &name,
+                    &extra_args,
+                    fallback_bin_paths,
+                    &selectors,
+                    advance_package_manager,
+                    catalog,
+                    state,
+                    out,
+                );
+            }
+            SegmentOutcome::InlineCommand { command, location } => {
+                if state.substitution_depth >= MAX_SUBSTITUTION_DEPTH {
+                    continue;
+                }
+                let start = out.commands.len();
+                let extra_start = out.extra_bin_paths.len();
+                state.substitution_depth += 1;
+                let inner = location.inner_catalog(catalog);
+                parse_script_internal(&command, advance_package_manager, &inner, state, out);
+                state.substitution_depth -= 1;
+                rebase_location_slice(out, start, extra_start, &location, catalog);
+            }
+            SegmentOutcome::ScriptCall {
+                name,
+                extra_args,
+                fallback_bin_paths,
+                location,
+            } => {
+                let expanded = resolve_script_call(
+                    &name,
+                    &extra_args,
+                    advance_package_manager,
+                    catalog,
+                    state,
+                    out,
+                );
+                if !expanded && !fallback_bin_paths.is_empty() {
+                    out.extra_bin_paths
+                        .extend(location.resolve_bin_paths(fallback_bin_paths, catalog));
+                }
+            }
+        }
+    }
+}
+
+/// Re-scan the body of a script invoked through a package manager, with the
+/// call-site arguments appended.
+///
+/// Only follows the indirection when the call site adds arguments: without them
+/// the body is already analyzed as a script of its own package, and following it
+/// anyway would add nothing.
+///
+/// Reachability is exactly what the caller put in the catalog. A production run
+/// that analyzes filtered scripts must build the catalog with
+/// [`ScriptCatalog::from_scripts_with_bodies`]: the names stay complete so the
+/// package-manager form still resolves to the script rather than to a
+/// same-named binary, while only the analyzed bodies are reachable, so
+/// `npm run lint -- --fix` cannot enter a dev-only body that script filtering
+/// deliberately skipped.
+///
+/// Expansion is bounded three times: [`MAX_SCRIPT_INDIRECTION_DEPTH`] bounds a
+/// single path, [`MAX_SCRIPT_EXPANSIONS`] bounds the total number of bodies
+/// expanded for one command, because the cycle guard only rejects names on the
+/// current path and mutually calling scripts otherwise fan out per path. The
+/// expansion budget of the catalog bounds the text that all its commands
+/// expand together, because each command starts with a fresh count.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring workspace script expansion"
+)]
+fn expand_workspace_script_call(
+    name: &str,
+    extra_args: &str,
+    fallback_bin_paths: Vec<String>,
+    selectors: &[PackageSelector],
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+    state: &mut ScriptExpansion,
+    out: &mut ParsedScript,
+) {
+    let selected = catalog.selected_packages(selectors);
+    if selected.is_empty() {
+        out.extra_bin_paths.extend(fallback_bin_paths);
+        return;
+    }
+    for package in selected {
+        let dir = catalog.relative_package_dir(package);
+        let package_catalog = catalog.package_catalog(package);
+        let cmd_start = out.commands.len();
+        let extra_start = out.extra_bin_paths.len();
+        let expanded = resolve_script_call(
+            name,
+            extra_args,
+            advance_package_manager,
+            &package_catalog,
+            state,
+            out,
+        );
+        let dirs = std::slice::from_ref(&dir);
+        for cmd in &mut out.commands[cmd_start..] {
+            cmd.map_paths(|paths| rebase_all(dirs, &paths));
+            cmd.map_bin_paths(|paths| rebase_all_bin_paths(dirs, &paths));
+        }
+        let tail = out.extra_bin_paths.split_off(extra_start);
+        out.extra_bin_paths
+            .extend(rebase_all_bin_paths(dirs, &tail));
+        if !expanded && !fallback_bin_paths.is_empty() {
+            out.extra_bin_paths
+                .extend(rebase_all_bin_paths(dirs, &fallback_bin_paths));
+        }
+    }
+}
+
+fn rebase_location_slice(
+    out: &mut ParsedScript,
+    cmd_start: usize,
+    extra_start: usize,
+    location: &RunLocation,
+    catalog: &ScriptCatalog,
+) {
+    for cmd in &mut out.commands[cmd_start..] {
+        cmd.map_paths(|paths| location.resolve_all(paths, catalog));
+        cmd.map_bin_paths(|paths| location.resolve_bin_paths(paths, catalog));
+    }
+    let tail = out.extra_bin_paths.split_off(extra_start);
+    out.extra_bin_paths
+        .extend(location.resolve_bin_paths(tail, catalog));
+}
+
+fn resolve_script_call(
+    name: &str,
+    extra_args: &str,
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+    state: &mut ScriptExpansion,
+    out: &mut ParsedScript,
+) -> bool {
+    if extra_args.is_empty()
+        || state.active.len() >= MAX_SCRIPT_INDIRECTION_DEPTH
+        || state.expansions >= MAX_SCRIPT_EXPANSIONS
+    {
+        return false;
+    }
+    let Some(entry) = catalog.body(name) else {
+        return false;
+    };
+    if state.active.iter().any(|active_name| active_name == name)
+        || !state.budget.take(entry.body.len() + 1 + extra_args.len())
+    {
+        return false;
+    }
+
+    let expanded = format!("{} {extra_args}", entry.body);
+    let outer_local_paths = state.local_paths;
+    state.local_paths = state.local_paths && entry.local;
+    state.expansions += 1;
+    state.active.push(name.to_string());
+    let home = catalog.at_scripts();
+    let start = out.commands.len();
+    let extra_start = out.extra_bin_paths.len();
+    parse_script_internal(&expanded, advance_package_manager, &home, state, out);
+    if !catalog.scripts_dir().is_empty() {
+        let location = RunLocation::Directory(catalog.scripts_dir().to_string());
+        rebase_location_slice(out, start, extra_start, &location, catalog);
+    }
+    state.active.pop();
+    state.local_paths = outer_local_paths;
+    true
+}
+
+/// Strip a matching pair of surrounding single or double quotes from a token.
+///
+/// Only strips when the token both starts and ends with the same quote character.
+/// A token with a single internal quote (e.g. `can't`) is returned unchanged.
+fn strip_surrounding_quotes(token: &str) -> &str {
+    if token.len() >= 2 {
+        let first = token.as_bytes()[0];
+        let last = token.as_bytes()[token.len() - 1];
+        if (first == b'\'' || first == b'"') && first == last {
+            return &token[1..token.len() - 1];
+        }
+    }
+    token
+}
+
+fn advance_past_package_manager_with_context(
+    tokens: &[&str],
+    idx: usize,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    context: &ScriptCommandContext<'_>,
+    catalog: &ScriptCatalog,
+) -> Option<PackageManagerTarget> {
+    // `bun test` runs the built-in test runner also when a script named
+    // `test` exists, so the Bun forms come before the script calls.
+    if let Some(target) = bun_file_runner_target(tokens, idx, catalog) {
+        return Some(target);
+    }
+
+    if let Some(target) = script_invocation_target(tokens, idx, catalog) {
+        return Some(target);
+    }
+
+    if let Some((binary_idx, location)) = package_manager_exec_binary(tokens, idx) {
+        return Some(PackageManagerTarget::Binary(binary_idx, location));
+    }
+
+    // `yarn eslint`, `yarn run eslint`, `pnpm eslint`, and `bun run eslint` run
+    // the binary when no script has that name. So do the forms that run in
+    // other workspace packages, such as `yarn workspace web eslint` and
+    // `pnpm --filter web eslint`. Only a binary of a declared dependency
+    // counts, so a typo or a missing script credits nothing.
+    if let Some(run) = package_manager_run(tokens, idx)
+        && run.runs_binary_without_script()
+        && !run.declares_script(catalog)
+    {
+        return resolve_known_dependency_binary(run.name, root, bin_map, context.declared_packages)
+            .map(|_| PackageManagerTarget::Binary(run.name_idx, run.location));
+    }
+
+    shell::advance_past_package_manager(tokens, idx)
+        .map(|binary_idx| PackageManagerTarget::Binary(binary_idx, RunLocation::Here))
+}
+
+/// Recognize `bun <file>`, `bun run <file>`, and `bun --watch <file>`, where
+/// Bun runs a script file. Bun runs a declared script with that name first, so
+/// a declared name is not a file. The target is `bun` itself, which then takes
+/// the file as a node-runner argument. `bun test` always runs the built-in
+/// test runner, also when a script named `test` exists, so its target is
+/// `bun` too.
+fn bun_file_runner_target(
+    tokens: &[&str],
+    idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<PackageManagerTarget> {
+    if tokens.get(idx) != Some(&"bun") {
+        return None;
+    }
+    let skip_runtime_flags = |mut i: usize| {
+        while tokens
+            .get(i)
+            .is_some_and(|token| shell::BUN_RUNTIME_FLAGS.contains(token))
+        {
+            i += 1;
+        }
+        i
+    };
+    let mut next = skip_runtime_flags(idx + 1);
+    if tokens.get(next) == Some(&"test") {
+        return Some(PackageManagerTarget::Binary(idx, RunLocation::Here));
+    }
+    if matches!(tokens.get(next), Some(&("run" | "run-script"))) {
+        next = skip_runtime_flags(next + 1);
+    }
+    let target = *tokens.get(next)?;
+    (looks_like_script_file(target) && !catalog.declares_script_at(target, &RunLocation::Here))
+        .then_some(PackageManagerTarget::Binary(idx, RunLocation::Here))
+}
+
+/// Recognize a package manager invocation of a package.json script.
+///
+/// Handles the explicit `run` form for npm, pnpm, yarn, and bun, plus the bare
+/// `yarn <script>` and `pnpm <script>` forms. npm 7 and later forward the
+/// positional arguments after the script name, and parse the `-`-prefixed
+/// arguments before `--` as npm config. The other managers forward all
+/// arguments directly and tolerate a `--` separator.
+fn script_invocation_target(
+    tokens: &[&str],
+    idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<PackageManagerTarget> {
+    let call = script_call_arguments(tokens, idx, catalog)?;
+    Some(PackageManagerTarget::Script {
+        name: call.name.to_string(),
+        forwarded: call.forwarded,
+        location: call.location,
+    })
+}
+
+/// A call of a declared script: its name, the indices of the call-site
+/// arguments that the package manager forwards, and where the script runs.
+struct ScriptCallArguments<'a> {
+    name: &'a str,
+    forwarded: Vec<usize>,
+    location: RunLocation,
+}
+
+/// Return the name of the declared script that `tokens` call at `idx`, the
+/// indices of the call-site arguments that the package manager forwards to
+/// it, and where the script runs. A call in selected workspace packages, or
+/// in the directory of one, forwards its arguments to the script of each
+/// package. A call in another directory, or in packages that no selection
+/// resolves, forwards nothing that counts here: the script there resolves
+/// the arguments against its own directory and can declare another body.
+fn script_call_arguments<'a>(
+    tokens: &'a [&'a str],
+    idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<ScriptCallArguments<'a>> {
+    let invocation = declared_script_invocation(tokens, idx, catalog)?;
+    let first = invocation.name_idx + 1;
+    let forwarded = if matches!(
+        invocation.location,
+        RunLocation::Directory(_) | RunLocation::OtherPackages
+    ) {
+        Vec::new()
+    } else if tokens.get(first) == Some(&"--") {
+        (first + 1..tokens.len()).collect()
+    } else if !invocation.npm_config_flags {
+        (first..tokens.len()).collect()
+    } else {
+        npm_forwarded_arguments(tokens, first)
+    };
+    Some(ScriptCallArguments {
+        name: invocation.name,
+        forwarded,
+        location: invocation.location,
+    })
+}
+
+/// Return the indices of the arguments from `first` on that npm forwards to
+/// a script: the positional arguments before `--` and every argument after
+/// it. npm consumes the `-`-prefixed arguments before `--` as its own config.
+fn npm_forwarded_arguments(tokens: &[&str], first: usize) -> Vec<usize> {
+    let mut forwarded = Vec::new();
+    let mut i = first;
+    while let Some(&token) = tokens.get(i) {
+        if token == "--" {
+            forwarded.extend(i + 1..tokens.len());
+            break;
+        }
+        if npm_flag_takes_value(token) {
+            i += 2;
+            continue;
+        }
+        if !token.starts_with('-') {
+            forwarded.push(i);
+        }
+        i += 1;
+    }
+    forwarded
+}
+
+/// How a command segment that calls a declared package.json script through a
+/// package manager resolves.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeclaredScriptCall {
+    /// The call adds no file references. It forwards no arguments, so the
+    /// body is analyzed as a script of its own, or the body belongs to another
+    /// workspace package, so its file arguments are relative to that package.
+    NoFileRefs,
+    /// The body is not known: several packages declare the name with
+    /// different bodies, or script filtering skipped it.
+    UnknownBody,
+    /// The command that the package manager runs: the script body with the
+    /// forwarded call-site arguments appended.
+    Command(String),
+    /// The commands that the package manager runs in workspace packages
+    /// selected by name (`yarn workspace web gen scripts/a.ts`): for each
+    /// selected package that declares the script, its body with the
+    /// forwarded call-site arguments appended.
+    InPackages(Vec<PackageScriptCommand>),
+}
+
+/// A script command that runs in a selected workspace package.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageScriptCommand {
+    /// The directory of the package, relative to the calling package. The
+    /// file arguments of `command` are relative to it.
+    pub dir: String,
+    /// The script body with the forwarded call-site arguments appended.
+    pub command: String,
+    /// The directory of the package, relative to the project root.
+    package_dir: String,
+}
+
+/// Resolve a command segment that calls a declared package.json script
+/// (`npm run lint -- src/a.ts`, `yarn lint src/a.ts`, `pnpm fmt src/a.ts`).
+/// Return `None` when the segment does not call a declared script.
+///
+/// `tokens` are the whitespace-separated words of one segment. Environment
+/// assignments, env wrappers, and command wrappers at the start are skipped
+/// (`varlock run -- yarn lint src/a.ts` calls the `lint` script).
+#[must_use]
+pub fn declared_script_call(
+    tokens: &[&str],
+    catalog: &ScriptCatalog,
+) -> Option<DeclaredScriptCall> {
+    let idx = skip_command_wrappers(tokens)?;
+    let ScriptCallArguments {
+        name,
+        forwarded,
+        location,
+    } = script_call_arguments(tokens, idx, catalog)?;
+    if forwarded.is_empty() {
+        return Some(DeclaredScriptCall::NoFileRefs);
+    }
+    let extra_args: Vec<&str> = forwarded.iter().map(|&i| tokens[i]).collect();
+    let extra_args = extra_args.join(" ");
+    if let RunLocation::Packages(selectors) = &location {
+        let commands: Vec<PackageScriptCommand> = catalog
+            .selected_packages(selectors)
+            .into_iter()
+            .filter_map(|package| {
+                let body = package.scripts().get(name)?;
+                Some(PackageScriptCommand {
+                    dir: catalog.relative_package_dir(package),
+                    command: format!("{body} {extra_args}"),
+                    package_dir: package.dir().to_string(),
+                })
+            })
+            .collect();
+        return Some(if commands.is_empty() {
+            DeclaredScriptCall::NoFileRefs
+        } else {
+            DeclaredScriptCall::InPackages(commands)
+        });
+    }
+    let Some(entry) = catalog.body(name) else {
+        return Some(DeclaredScriptCall::UnknownBody);
+    };
+    if !entry.local {
+        return Some(DeclaredScriptCall::NoFileRefs);
+    }
+    Some(DeclaredScriptCall::Command(format!(
+        "{} {extra_args}",
+        entry.body
+    )))
+}
+
+struct DeclaredScriptInvocation<'a> {
+    name: &'a str,
+    name_idx: usize,
+    /// `true` for `npm run`: npm parses `-`-prefixed call-site arguments
+    /// before `--` as its own config and does not forward them.
+    npm_config_flags: bool,
+    /// Where the call runs the script.
+    location: RunLocation,
+}
+
+fn declared_script_invocation<'a>(
+    tokens: &'a [&'a str],
+    idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<DeclaredScriptInvocation<'a>> {
+    let run = package_manager_run(tokens, idx)?;
+    if !run.declares_script(catalog) {
+        return None;
+    }
+
+    Some(DeclaredScriptInvocation {
+        name: run.name,
+        name_idx: run.name_idx,
+        npm_config_flags: run.explicit && run.manager == "npm",
+        location: catalog.script_call_location(run.location),
+    })
+}
+
+/// A package manager form that runs a script by name: `npm run <name>`,
+/// `yarn [run] <name>`, `pnpm [run] <name>`, or `bun [run] <name>`, plus the
+/// forms that run it in other workspace packages, such as
+/// `yarn workspace web <name>` and `pnpm -r run <name>`.
+struct PackageManagerRun<'a> {
+    manager: &'a str,
+    name: &'a str,
+    name_idx: usize,
+    /// `true` for the explicit `run` or `run-script` subcommand.
+    explicit: bool,
+    /// Where the script or binary runs.
+    location: RunLocation,
+    /// `true` when a `yarn run` flag skips the scripts of the calling package.
+    skips_local_scripts: bool,
+}
+
+impl PackageManagerRun<'_> {
+    /// Whether the package manager runs a binary with this name when no
+    /// script has it. yarn does for both forms, pnpm for the bare form, and
+    /// bun for `bun run`. npm never does.
+    fn runs_binary_without_script(&self) -> bool {
+        match self.manager {
+            "yarn" => true,
+            "pnpm" => !self.explicit && !PNPM_BUILTIN_COMMANDS.contains(&self.name),
+            "bun" => self.explicit,
+            _ => false,
+        }
+    }
+}
+
+fn package_manager_run<'a>(tokens: &'a [&'a str], idx: usize) -> Option<PackageManagerRun<'a>> {
+    let ManagerPrefix {
+        manager,
+        subcmd_idx: next,
+        mut location,
+    } = package_manager_prefix(tokens, idx)?;
+    let subcmd = *tokens.get(next)?;
+    // `yarn node` runs Node.js, and `nubx <binary>` runs a binary: neither calls a script.
+    if (manager == "yarn" && subcmd == "node") || manager == "nubx" {
+        return None;
+    }
+
+    let (name_idx, explicit) = if manager == vite_plus::VPR {
+        (vite_plus::skip_run_flags(tokens, next, &mut location), true)
+    } else if matches!(subcmd, "run" | "run-script") {
+        let name_idx = match manager {
+            "npm" => {
+                npm_run_location(tokens, next + 1, &mut location);
+                npm_include_workspace_root(&tokens[idx + 1..], &mut location);
+                skip_npm_config_flags(tokens, next + 1)
+            }
+            "pnpm" | "nub" => skip_pnpm_flags(manager, tokens, next + 1, &mut location),
+            "yarn" => yarn_run::skip_run_flags(tokens, next + 1),
+            "vp" => vite_plus::skip_run_flags(tokens, next + 1, &mut location),
+            _ => next + 1,
+        };
+        (name_idx, true)
+    } else if matches!(manager, "yarn" | "pnpm" | "bun")
+        && !subcmd.starts_with('-')
+        && !PACKAGE_MANAGER_BUILTIN_COMMANDS.contains(&subcmd)
+    {
+        (next, false)
+    } else {
+        return None;
+    };
+
+    let name = *tokens.get(name_idx)?;
+    Some(PackageManagerRun {
+        skips_local_scripts: manager == "yarn"
+            && yarn_run::skips_local_scripts(&tokens[next..name_idx]),
+        manager,
+        name,
+        name_idx,
+        explicit,
+        location,
+    })
+}
+
+/// Return the index of the first token from `idx` that is not an npm config
+/// flag (or the value of such a flag), and record in `location` the
+/// workspaces or the directory that the flags select.
+fn skip_npm_flags(tokens: &[&str], mut idx: usize, location: &mut RunLocation) -> usize {
+    while let Some(&token) = tokens.get(idx) {
+        if token == "--" || !token.starts_with('-') {
+            break;
+        }
+        idx += apply_npm_flag(tokens, idx, location);
+    }
+    idx.min(tokens.len())
+}
+
+/// Record the workspaces or the directory that the npm config flags from
+/// `from` up to `--` select (`npm run lint -w web`).
+fn npm_run_location(tokens: &[&str], from: usize, location: &mut RunLocation) {
+    let mut idx = from;
+    while let Some(&token) = tokens.get(idx) {
+        if token == "--" {
+            break;
+        }
+        idx += if token.starts_with('-') {
+            apply_npm_flag(tokens, idx, location)
+        } else {
+            1
+        };
+    }
+}
+
+/// Add the root package to an npm workspace selection when the npm flags in
+/// `tokens`, up to `--`, set `--include-workspace-root` (`-iwr`). npm adds
+/// the root to every workspace selection, `-w <name>` included. The last
+/// value of the flag wins, and the flag alone selects no workspace.
+fn npm_include_workspace_root(tokens: &[&str], location: &mut RunLocation) {
+    let include_root = tokens.iter().take_while(|token| **token != "--").fold(
+        false,
+        |include, token| match *token {
+            "-iwr" | "--include-workspace-root" | "--include-workspace-root=true" => true,
+            "--include-workspace-root=false" | "--no-include-workspace-root" => false,
+            _ => include,
+        },
+    );
+    if include_root && matches!(location, RunLocation::Packages(_)) {
+        location.select_package(PackageSelector::root());
+    }
+}
+
+/// Record what the npm config flag at `idx` selects, and return the number
+/// of tokens it takes: two for a flag with a separate value, else one.
+fn apply_npm_flag(tokens: &[&str], idx: usize, location: &mut RunLocation) -> usize {
+    let token = tokens[idx];
+    let (flag, value, width) = if npm_flag_takes_value(token) {
+        (token, tokens.get(idx + 1).copied(), 2)
+    } else if let Some((flag, value)) = token.split_once('=') {
+        (flag, Some(value), 1)
+    } else {
+        (token, None, 1)
+    };
+    match flag {
+        "-w" | "--workspace" => {
+            location.select_package(PackageSelector::npm_workspace(value.unwrap_or_default()));
+        }
+        "-ws" => location.select_package(PackageSelector::npm_workspaces()),
+        "--workspaces" if value.is_none_or(|value| value == "true") => {
+            location.select_package(PackageSelector::npm_workspaces());
+        }
+        "-C" | "--prefix" => {
+            if let Some(dir) = value {
+                location.select_directory(dir);
+            }
+        }
+        _ => {}
+    }
+    width
+}
+
+/// Return the index of the yarn subcommand after `yarn --cwd <dir>`,
+/// `yarn workspace <name>`, `yarn workspaces foreach [flags]`, or
+/// `yarn workspaces run` (yarn classic), and record in `location` the directory or the packages that they select.
+fn skip_yarn_selection(tokens: &[&str], mut idx: usize, location: &mut RunLocation) -> usize {
+    while let Some(&token) = tokens.get(idx) {
+        if token == "--cwd" {
+            if let Some(dir) = tokens.get(idx + 1) {
+                location.select_directory(dir);
+            }
+            idx += 2;
+        } else if let Some(dir) = token.strip_prefix("--cwd=") {
+            location.select_directory(dir);
+            idx += 1;
+        } else if matches!(token, "-s" | "--silent") {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let idx = idx.min(tokens.len());
+    match tokens.get(idx..idx + 2) {
+        Some(["workspace", name]) => {
+            location.select_package(PackageSelector::yarn_workspace(name));
+            idx + 2
+        }
+        Some(["workspaces", "foreach"]) => skip_yarn_foreach_flags(tokens, idx + 2, location),
+        // Yarn classic runs `yarn run <cmd>` in every workspace. Point at
+        // `run` so the caller parses the next token as an explicit run.
+        Some(["workspaces", "run"]) => {
+            location.select_all_packages();
+            idx + 1
+        }
+        _ => idx,
+    }
+}
+
+/// Return the index of the first token from `idx` that is not a
+/// `yarn workspaces foreach` flag (or the value of such a flag), and record
+/// in `location` the packages that the flags select. Only `-A` (`--all`),
+/// narrowed by `--include` and `--exclude`, resolves to packages. The other
+/// selections, such as `--since`, `--recursive`, and `--no-private`, need
+/// facts that the workspace map does not hold.
+fn skip_yarn_foreach_flags(tokens: &[&str], mut idx: usize, location: &mut RunLocation) -> usize {
+    let mut all = false;
+    let mut resolved = true;
+    let mut selectors = Vec::new();
+    while let Some(&token) = tokens.get(idx) {
+        let (flag, value, width) = if YARN_FOREACH_BOOLEAN_FLAGS.contains(&token) {
+            (token, None, 1)
+        } else if YARN_FOREACH_VALUE_FLAGS.contains(&token) {
+            (token, tokens.get(idx + 1).copied(), 2)
+        } else if let Some((flag, value)) = token.split_once('=')
+            && (YARN_FOREACH_VALUE_FLAGS.contains(&flag) || flag == "--since")
+        {
+            (flag, Some(value), 1)
+        } else {
+            break;
+        };
+        match (flag, value) {
+            ("-A" | "--all", _) => all = true,
+            ("--include", Some(glob)) => {
+                selectors.push(PackageSelector::yarn_foreach_glob(glob, false));
+            }
+            ("--exclude", Some(glob)) => {
+                selectors.push(PackageSelector::yarn_foreach_glob(glob, true));
+            }
+            (
+                "-R" | "--recursive" | "-W" | "--worktree" | "--since" | "--from" | "--no-private",
+                _,
+            ) => resolved = false,
+            _ => {}
+        }
+        idx += width;
+    }
+    if all && resolved {
+        // Yarn berry lists the root package as a workspace, so `-A` runs in
+        // it too.
+        location.select_all_packages();
+        location.select_package(PackageSelector::include_root());
+        for selector in selectors {
+            location.select_package(selector);
+        }
+    } else {
+        location.select_unresolved_packages();
+    }
+    idx.min(tokens.len())
+}
+
+/// Skip the npm config flags between `npm run` and the script name, as in
+/// `npm run -s lint`.
+fn skip_npm_config_flags(tokens: &[&str], idx: usize) -> usize {
+    skip_npm_flags(tokens, idx, &mut RunLocation::Here)
+}
+
+/// Return the command that a segment invokes, after environment assignments,
+/// env wrappers, package-manager prefixes, and command wrappers.
+///
+/// A call of a script that `catalog` or a selected workspace package declares
+/// has no binary: the package manager runs the script, also when a binary
+/// has the same name. The result is then `None`, or a command without file
+/// references at the script name when the call selects other workspace
+/// packages or another directory. Otherwise `yarn <name>`, `yarn run <name>`,
+/// `pnpm <name>`, and `bun run <name>` count as the binary `<name>`, because
+/// the package manager runs that binary when no script has the name.
+#[must_use]
+pub fn invoked_command(
+    tokens: &[&str],
+    mut idx: usize,
+    catalog: &ScriptCatalog,
+) -> Option<InvokedCommand> {
+    let mut location = RunLocation::Here;
+    loop {
+        idx = shell::skip_initial_wrappers(tokens, idx)?;
+        let run = package_manager_run(tokens, idx);
+        if let Some(run) = &run
+            && (run.declares_script(catalog) || !run.runs_binary_without_script())
+        {
+            if run.location == RunLocation::Here {
+                return None;
+            }
+            // A script in other packages or another directory: its body and
+            // its arguments belong to that location.
+            return Some(InvokedCommand {
+                index: run.name_idx,
+                base_dirs: Some(Vec::new()),
+            });
+        }
+        let (binary_idx, binary_location) =
+            if let Some(exec) = package_manager_exec_binary(tokens, idx) {
+                exec
+            } else if let Some(run) = run
+                && run.runs_binary_without_script()
+            {
+                (run.name_idx, run.location)
+            } else {
+                (
+                    shell::advance_past_package_manager(tokens, idx)?,
+                    RunLocation::Here,
+                )
+            };
+        location = location.nest(binary_location);
+        match command_wrapper_child_index(tokens, binary_idx) {
+            Some(child_idx) => {
+                location = location.nest(command_wrapper_location(tokens, binary_idx));
+                idx = child_idx;
+            }
+            None => {
+                return Some(InvokedCommand {
+                    index: binary_idx,
+                    base_dirs: location.base_dirs(catalog),
+                });
+            }
+        }
+    }
+}
+
+/// Return the target of the command that a command wrapper runs from `idx`,
+/// through nested wrappers, as `advance_package_manager` resolves it.
+fn wrapped_command_target(
+    tokens: &[&str],
+    mut idx: usize,
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+) -> Option<PackageManagerTarget> {
+    let mut location = RunLocation::Here;
+    loop {
+        idx = shell::skip_initial_wrappers(tokens, idx)?;
+        match advance_package_manager(tokens, idx, catalog)? {
+            PackageManagerTarget::Binary(binary_idx, binary_location) => {
+                location = location.nest(binary_location);
+                match command_wrapper_child_index(tokens, binary_idx) {
+                    Some(child_idx) => {
+                        location = location.nest(command_wrapper_location(tokens, binary_idx));
+                        idx = child_idx;
+                    }
+                    None => return Some(PackageManagerTarget::Binary(binary_idx, location)),
+                }
+            }
+            script @ PackageManagerTarget::Script { .. } => return Some(script),
+        }
+    }
+}
+
+/// What a command segment resolved to.
+enum SegmentOutcome {
+    Command(ScriptCommand),
+    /// `node_modules/.bin/<name>` paths found in a segment that produced no
+    /// runnable command (for example an assignment-only segment or an
+    /// unresolved package-manager script call).
+    BinPaths(Vec<String>),
+    /// A package manager invocation of a package.json script, with the
+    /// arguments the call site forwards to that script's body.
+    ScriptCall {
+        name: String,
+        extra_args: String,
+        /// `node_modules/.bin` paths in the call's arguments, credited only
+        /// when `resolve_script_call` does not expand the target script body.
+        fallback_bin_paths: Vec<String>,
+        /// Where the package manager runs the script.
+        location: RunLocation,
+    },
+    /// A full command that a multiplexer or an inline wrapper receives as one
+    /// argument (`concurrently "tsx watch src/api.ts"`, `sh -c "tsc -b"`),
+    /// parsed like a script body.
+    InlineCommand {
+        command: String,
+        /// Where the command runs.
+        location: RunLocation,
+    },
+}
+
+fn command_runtime_host(
+    binary: &str,
+    args: &[&str],
+    location: &RunLocation,
+) -> Option<&'static str> {
+    (location == &RunLocation::Here && binary == "next" && args.first() == Some(&"start"))
+        .then_some("next")
+}
+
+/// Raw text and decoded words of one command segment.
+struct SegmentTokens<'a> {
+    text: &'a str,
+    words: &'a [shell::ShellWord<'a>],
+    tokens: &'a [&'a str],
+}
+
+/// Parse a single command segment (after splitting on shell operators).
+fn parse_command_segment(
+    segment: &str,
+    advance_package_manager: &impl Fn(&[&str], usize, &ScriptCatalog) -> Option<PackageManagerTarget>,
+    catalog: &ScriptCatalog,
+) -> Vec<SegmentOutcome> {
+    let mut outcomes = Vec::new();
+    let expanded = shell::command_text(segment);
+    let text = expanded.as_ref();
+    let words = shell::split_words(text);
+    let tokens: Vec<&str> = words.iter().map(|word| word.value.as_ref()).collect();
+    let seg = SegmentTokens {
+        text,
+        words: &words,
+        tokens: &tokens,
+    };
+    let Some(mut idx) = shell::skip_initial_wrappers(seg.tokens, 0) else {
+        push_bin_path_only(&mut outcomes, &seg, &RunLocation::Here, catalog);
+        return outcomes;
+    };
+    let mut location = RunLocation::Here;
+    let mut runner_packages = Vec::new();
+    for _ in 0..command_wrappers::MAX_COMMAND_WRAPPER_DEPTH {
+        let runner_start = idx;
+        let Some(target) = advance_package_manager(seg.tokens, idx, catalog) else {
+            push_unresolved_bin_paths(&mut outcomes, &seg, idx, &location, catalog);
+            return outcomes;
+        };
+        idx = match target {
+            PackageManagerTarget::Binary(binary_idx, binary_location) => {
+                if binary_idx > runner_start {
+                    collect_runner_package_flags(
+                        &seg.tokens[runner_start..binary_idx],
+                        &mut runner_packages,
+                    );
+                }
+                location = location.nest(binary_location);
+                binary_idx
+            }
+            PackageManagerTarget::Script {
+                name,
+                forwarded,
+                location: script_location,
+            } => {
+                push_prefix_bin_paths(&mut outcomes, &seg, idx, &location, catalog);
+                outcomes.push(SegmentOutcome::ScriptCall {
+                    name,
+                    extra_args: forwarded_arguments(seg.text, seg.words, &forwarded),
+                    fallback_bin_paths: bin_paths::segment_suffix_bin_paths(
+                        seg.text, seg.words, seg.tokens, idx,
+                    ),
+                    location: location.nest(script_location),
+                });
+                return outcomes;
+            }
+        };
+
+        let Some(command_start) = command_wrapper_child_index(seg.tokens, idx) else {
+            break;
+        };
+        let config_args = command_wrapper_config_args(seg.tokens, idx, command_start);
+        if !config_args.is_empty() {
+            outcomes.push(SegmentOutcome::Command(ScriptCommand {
+                binary: seg.tokens[idx].to_string(),
+                config_args: location.resolve_all(config_args, catalog),
+                file_args_command: seg.tokens[idx].to_string(),
+                ..ScriptCommand::default()
+            }));
+        }
+        location = location.nest(command_wrapper_location(seg.tokens, idx));
+        let mut wrapper_flag_packages = Vec::new();
+        if matches!(tool_name(seg.tokens[idx]), "vp" | "vpx") {
+            collect_runner_package_flags(
+                &seg.tokens[idx..command_start],
+                &mut wrapper_flag_packages,
+            );
+        }
+        let wrapped = wrapped_command_args(&seg, command_start, advance_package_manager, catalog);
+        outcomes.push(SegmentOutcome::Command(ScriptCommand {
+            binary: seg.tokens[idx].to_string(),
+            config_args: location.resolve_all(wrapped.config_args, catalog),
+            file_args: location.resolve_all(wrapped.file_args, catalog),
+            file_args_command: wrapped.command.to_string(),
+            flag_packages: wrapper_flag_packages,
+            test_file_args: location.resolve_all(wrapped.test_file_args, catalog),
+            runs_modules: wrapped.runs_modules,
+            tsc_emit_override: wrapped.tsc_emit_override,
+            run_dirs: location.resolve_all(vec![String::new()], catalog),
+            ..ScriptCommand::default()
+        }));
+        let Some(next) = shell::skip_initial_wrappers(seg.tokens, command_start) else {
+            push_bin_path_only(&mut outcomes, &seg, &location, catalog);
+            return outcomes;
+        };
+        idx = next;
+    }
+
+    push_leaf_outcomes(
+        &mut outcomes,
+        &seg,
+        idx,
+        &location,
+        catalog,
+        runner_packages,
+    );
+    outcomes
+}
+
+fn push_leaf_outcomes(
+    outcomes: &mut Vec<SegmentOutcome>,
+    seg: &SegmentTokens<'_>,
+    idx: usize,
+    location: &RunLocation,
+    catalog: &ScriptCatalog,
+    runner_packages: Vec<String>,
+) {
+    let binary = seg.tokens[idx].to_string();
+    let bin_path_args = location.resolve_bin_paths(
+        bin_paths::segment_bin_path_args(seg.text, seg.words, seg.tokens, Some(idx)),
+        catalog,
+    );
+
+    if SCRIPT_MULTIPLEXERS.contains(&binary.as_str()) {
+        push_multiplexer_outcomes(
+            outcomes,
+            binary,
+            bin_path_args,
+            &seg.tokens[idx + 1..],
+            location,
+            runner_packages,
+        );
+        return;
+    }
+
+    let mut path_args = command_path_args(&binary, seg, idx);
+    let inline = inline_commands(&binary, &seg.tokens[idx + 1..], catalog);
+    if let Some(inline) = &inline {
+        // A quoted command that ends in a file name looks like a path.
+        let is_own = |arg: &String| inline.own_files && !inline.commands.contains(&arg.as_str());
+        path_args.file_args.retain(is_own);
+        path_args.config_args.retain(is_own);
+    }
+    let mut flag_packages = runner_packages;
+    for pkg in flag_credits::flag_referenced_packages(&binary, &seg.tokens[idx + 1..]) {
+        if !flag_packages.contains(&pkg) {
+            flag_packages.push(pkg);
+        }
+    }
+    let production_runtime_host = command_runtime_host(&binary, &seg.tokens[idx + 1..], location);
+    let test_file_args =
+        node_test::test_file_args(&binary, &seg.tokens[idx + 1..], &path_args.file_args);
+    outcomes.push(SegmentOutcome::Command(ScriptCommand {
+        test_file_args: location.resolve_all(test_file_args, catalog),
+        file_args_command: path_args.command,
+        binary,
+        config_args: location.resolve_all(path_args.config_args, catalog),
+        file_args: location.resolve_all(path_args.file_args, catalog),
+        flag_packages,
+        bin_path_args,
+        production_runtime_host,
+        runs_modules: path_args.runs_modules,
+        tsc_emit_override: path_args.tsc_emit_override,
+        run_dirs: location.resolve_all(vec![String::new()], catalog),
+    }));
+    outcomes.extend(
+        inline
+            .into_iter()
+            .flat_map(|inline| inline.commands)
+            .map(|command| SegmentOutcome::InlineCommand {
+                command: command.to_string(),
+                location: location.clone(),
+            }),
+    );
+}
+
+fn push_prefix_bin_paths(
+    outcomes: &mut Vec<SegmentOutcome>,
+    seg: &SegmentTokens<'_>,
+    idx: usize,
+    location: &RunLocation,
+    catalog: &ScriptCatalog,
+) {
+    let paths = location.resolve_bin_paths(
+        bin_paths::token_range_bin_paths(seg.text, seg.words, seg.tokens, 0..idx),
+        catalog,
+    );
+    if !paths.is_empty() {
+        outcomes.push(SegmentOutcome::BinPaths(paths));
+    }
+}
+
+fn push_unresolved_bin_paths(
+    outcomes: &mut Vec<SegmentOutcome>,
+    seg: &SegmentTokens<'_>,
+    idx: usize,
+    location: &RunLocation,
+    catalog: &ScriptCatalog,
+) {
+    push_prefix_bin_paths(outcomes, seg, idx, location, catalog);
+    let suffix_location = package_manager_run(seg.tokens, idx).map_or_else(
+        || location.clone(),
+        |run| location.clone().nest(run.location),
+    );
+    let suffix_paths = suffix_location.resolve_bin_paths(
+        bin_paths::segment_suffix_bin_paths(seg.text, seg.words, seg.tokens, idx),
+        catalog,
+    );
+    if !suffix_paths.is_empty() {
+        outcomes.push(SegmentOutcome::BinPaths(suffix_paths));
+    }
+}
+
+fn push_multiplexer_outcomes(
+    outcomes: &mut Vec<SegmentOutcome>,
+    binary: String,
+    bin_path_args: Vec<String>,
+    args: &[&str],
+    location: &RunLocation,
+    flag_packages: Vec<String>,
+) {
+    let inline_commands = if binary == CONCURRENTLY {
+        concurrently_inline_commands(args)
+    } else {
+        Vec::new()
+    };
+    outcomes.push(SegmentOutcome::Command(ScriptCommand {
+        file_args_command: binary.clone(),
+        binary,
+        flag_packages,
+        bin_path_args,
+        ..ScriptCommand::default()
+    }));
+    outcomes.extend(
+        inline_commands
+            .into_iter()
+            .map(|command| SegmentOutcome::InlineCommand {
+                command: command.to_string(),
+                location: location.clone(),
+            }),
+    );
+}
+
+fn push_bin_path_only(
+    outcomes: &mut Vec<SegmentOutcome>,
+    seg: &SegmentTokens<'_>,
+    location: &RunLocation,
+    catalog: &ScriptCatalog,
+) {
+    let bin_path_args = location.resolve_bin_paths(
+        bin_paths::segment_bin_path_args(seg.text, seg.words, seg.tokens, None),
+        catalog,
+    );
+    if !bin_path_args.is_empty() {
+        outcomes.push(SegmentOutcome::BinPaths(bin_path_args));
+    }
+}
+
+/// Return `true` when `binary` is a monorepo task runner such as `turbo`,
+/// whose arguments are never entry points of the calling package.
+#[must_use]
+pub fn is_task_runner(binary: &str) -> bool {
+    TASK_RUNNERS.contains(&tool_name(binary))
+}
+
+/// The source text of the forwarded words, with quoting intact, so the
+/// re-scanned script body sees the arguments as the shell would pass them.
+fn forwarded_arguments(
+    segment: &str,
+    words: &[shell::ShellWord<'_>],
+    forwarded: &[usize],
+) -> String {
+    forwarded
+        .iter()
+        .filter_map(|&i| {
+            let start = words.get(i)?.start;
+            let end = words.get(i + 1).map_or(segment.len(), |next| next.start);
+            Some(segment[start..end].trim_end())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Check if a token is an environment variable assignment (`KEY=value`).
+fn is_env_assignment(token: &str) -> bool {
+    token.find('=').is_some_and(|eq_pos| {
+        let name = &token[..eq_pos];
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Check if a token looks like a file path (has a known extension or path separator).
+/// Stricter than `could_be_file_path` — used by CI command extractors to recognize
+/// definitely-path-shaped tokens.
+fn looks_like_file_path(token: &str) -> bool {
+    if !could_be_file_path(token) {
+        return false;
+    }
+
+    const EXTENSIONS: &[&str] = &[
+        ".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx", ".json", ".yaml", ".yml",
+        ".toml", ".sh", ".bash",
+    ];
+    if EXTENSIONS.iter().any(|ext| token.ends_with(ext)) {
+        return true;
+    }
+    if token.starts_with("./") || token.starts_with("../") {
+        return true;
+    }
+    // A bare positional token is never whitespace-internal: the shell word
+    // splitter only produces a multi-word value when the source was quoted
+    // (issue #2592: a quoted jq filter such as `.proposals // {}` contains a
+    // path separator but is shell/filter syntax, not a file path).
+    token.contains('/')
+        && !token.contains(char::is_whitespace)
+        && !token.starts_with('@')
+        && !token.contains("://")
+}
+
+/// Check if a token looks like a standalone script file reference (must have a
+/// script-like source extension and a path-like structure, not a bare command
+/// name).
+#[must_use]
+pub fn looks_like_script_file(token: &str) -> bool {
+    if !could_be_file_path(token) {
+        return false;
+    }
+    let extensions = [
+        ".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx", ".gts", ".gjs",
+    ];
+    if !extensions.iter().any(|ext| token.ends_with(ext)) {
+        return false;
+    }
+    token.contains('/') || token.starts_with("./") || token.starts_with("../")
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test assertions use std HashMap for readability"
+)]
+#[path = "scripts_tests.rs"]
+mod tests;

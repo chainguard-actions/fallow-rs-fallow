@@ -1,0 +1,1434 @@
+use crate::visitor::VisitorFlags;
+#[path = "parse_shared_state.rs"]
+mod semantic_attachment;
+pub use semantic_attachment::compute_semantic_usage_for_extractor_with_mode;
+use semantic_attachment::{
+    BindingReferenceFlags, append_forward_only_import_binding_facts,
+    collect_binding_reference_usage, export_specifier_only_bindings, imported_call_reference_spans,
+    jsx_tag_only_bindings, local_callee_roots, local_callee_use_sites,
+    module_binding_reference_spans, proof_scope_facts,
+};
+#[path = "parse_mock_api.rs"]
+mod mock_api;
+#[path = "parse_svelte_context.rs"]
+mod svelte_context;
+use mock_api::compute_mock_api_reference_spans;
+#[path = "parse_jsdoc_visibility.rs"]
+mod jsdoc_visibility;
+use jsdoc_visibility::apply_jsdoc_visibility_tags;
+#[path = "parse_cjs_roots.rs"]
+mod cjs_roots;
+#[path = "parse_primary.rs"]
+mod primary;
+use primary::build_primary_extractor;
+#[path = "parse_root_unresolved.rs"]
+mod root_unresolved;
+use root_unresolved::compute_root_unresolved_names;
+use std::path::Path;
+
+use oxc_allocator::Allocator;
+use oxc_ast::{
+    AstKind,
+    ast::{Comment, Program},
+};
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::{SourceType, Span};
+
+use crate::ExportInfo;
+use crate::ModuleInfo;
+use crate::astro::is_astro_file;
+use crate::css::{is_css_file, parse_css_to_module};
+use crate::glimmer::{is_glimmer_file, strip_glimmer_templates};
+use crate::graphql::{is_graphql_file, parse_graphql_to_module};
+use crate::html::{is_html_file, parse_html_to_module_with_complexity};
+use crate::mdx::is_mdx_file;
+use crate::sfc::is_sfc_file;
+use crate::visitor::{ModuleInfoExtractor, RouteLoadHarvestMode};
+use fallow_types::discover::FileId;
+use fallow_types::extract::{FlagPatterns, FunctionComplexity, ImportInfo, ImportedName};
+
+use crate::flags::ExtractedFlags;
+use crate::parse_degradation::ParseDegradation;
+use crate::parse_options::parse_options_for;
+
+struct JsxRetryParse {
+    extractor: ModuleInfoExtractor,
+    semantic_usage: SemanticUsage,
+    complexity: Vec<FunctionComplexity>,
+    flags: ExtractedFlags,
+    parsed_suppressions: crate::suppress::ParsedSuppressions,
+    degradation: ParseDegradation,
+}
+
+fn source_type_for_path(path: &Path) -> SourceType {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        // Discovery admits a file without an extension only as a Node.js
+        // `bin` script. Its module kind comes from the content, as for `.js`.
+        None => SourceType::unambiguous(),
+        Some("gts") => SourceType::ts(),
+        Some("gjs") => SourceType::mjs(),
+        _ => SourceType::from_path(path).unwrap_or_default(),
+    }
+}
+
+/// [`crate::parse_source_to_module_with_flags`] on the current stack, without
+/// the nesting guard.
+pub fn parse_source_to_module_unbounded(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    need_complexity: bool,
+    options: &crate::module_parse::ExtractionOptions<'_>,
+) -> ModuleInfo {
+    let mut module = parse_source_to_module_inner(
+        file_id,
+        path,
+        source,
+        content_hash,
+        need_complexity,
+        options,
+    );
+    if is_glimmer_file(path) {
+        crate::visitor::mark_template_callers(&mut module);
+        if options
+            .needs
+            .contains(crate::ParseNeeds::COMPONENT_CONTRACTS)
+        {
+            crate::glimmer::apply_template_contracts(&mut module, source);
+        }
+    }
+    crate::iconify::add_markup_icons(path, source, &mut module);
+    // Keep this post-parse guard as defense in depth. The extractor is also
+    // mode-gated before the AST walk, so incompatible route producer names never
+    // enter the shared cached field in the first place.
+    if route_load_harvest_mode_for_path(path) == RouteLoadHarvestMode::None {
+        module.update_loader_facts(|facts| {
+            facts.load_return_keys = Vec::new();
+            facts.has_unharvestable_load = false;
+        });
+    }
+    module
+}
+
+/// Whether a file is a SvelteKit page-load producer:
+/// `+page.{ts,server.ts,js,server.js}`. Layout loads (`+layout(.server).{ts,js}`)
+/// are out of scope for v1 (cut A). The leading `+` is a SvelteKit-only
+/// filename convention, so no ordinary module matches.
+fn is_sveltekit_page_load_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        "+page.ts" | "+page.server.ts" | "+page.js" | "+page.server.js"
+    )
+}
+
+fn route_load_harvest_mode_for_path(path: &Path) -> RouteLoadHarvestMode {
+    if is_sveltekit_page_load_file(path) {
+        return RouteLoadHarvestMode::SvelteKitPage;
+    }
+    if is_conventional_route_loader_file(path) {
+        return RouteLoadHarvestMode::ConventionalRoute;
+    }
+    RouteLoadHarvestMode::None
+}
+
+fn is_conventional_route_loader_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('+') {
+        return false;
+    }
+    if !matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "tsx" | "js" | "jsx")
+    ) {
+        return false;
+    }
+    if matches!(name, "root.ts" | "root.tsx" | "root.js" | "root.jsx")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|part| part.to_str())
+            .is_some_and(|part| matches!(part, "app" | "src"))
+    {
+        return true;
+    }
+    path_has_route_dir(path, "app") || path_has_route_dir(path, "src")
+}
+
+fn path_has_route_dir(path: &Path, app_dir: &str) -> bool {
+    let mut previous = None;
+    for part in path.components().filter_map(|c| c.as_os_str().to_str()) {
+        if previous == Some(app_dir) && part == "routes" {
+            return true;
+        }
+        previous = Some(part);
+    }
+    false
+}
+
+fn parse_source_to_module_inner(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    need_complexity: bool,
+    options: &crate::module_parse::ExtractionOptions<'_>,
+) -> ModuleInfo {
+    let flag_patterns = options
+        .needs
+        .contains(crate::ParseNeeds::FLAGS)
+        .then_some(options.flag_patterns);
+    let gates = options.gates();
+    if let Some(mut module) =
+        parse_non_js_source_to_module(file_id, path, source, content_hash, need_complexity, gates)
+    {
+        let facts = crate::federation_runtime::extract_federation_runtime_facts(path, source);
+        if !facts.is_empty() {
+            module.semantic_facts = module.semantic_facts.iter().cloned().chain(facts).collect();
+        }
+        return module;
+    }
+
+    let stripped_glimmer_source = is_glimmer_file(path)
+        .then(|| strip_glimmer_templates(source))
+        .flatten();
+    let parser_source = stripped_glimmer_source.as_deref().unwrap_or(source);
+    let source_type = source_type_for_path(path);
+    let allocator = Allocator::default();
+    let parser_return = Parser::new(&allocator, parser_source, source_type)
+        .with_options(parse_options_for(source_type))
+        .parse();
+    if let Some(observer) = options.observer {
+        observer.observe(&crate::ObservedProgram {
+            file_id,
+            path,
+            source,
+            parser_source,
+            source_type,
+            program: &parser_return.program,
+        });
+    }
+    let mut degradation = ParseDegradation::from_parser(&parser_return);
+
+    let mut parsed_suppressions =
+        crate::suppress::parse_suppressions(&parser_return.program.comments, source);
+
+    let (mut extractor, mut semantic_usage) =
+        build_primary_extractor(&parser_return.program, path, source, source_type, gates);
+
+    let line_offsets = fallow_types::extract::compute_line_offsets(source);
+
+    let (mut complexity, mut flags) = compute_primary_complexity_and_flags(
+        &parser_return.program,
+        parser_source,
+        &extractor.inline_template_findings,
+        &line_offsets,
+        need_complexity,
+        flag_patterns,
+    );
+
+    apply_jsx_retry_or_jsdoc(
+        &JsxRetryOrJsdocInput {
+            path,
+            parser_source,
+            source_type,
+            need_complexity,
+            line_offsets: &line_offsets,
+            comments: &parser_return.program.comments,
+            source,
+            export_statements: &crate::jsdoc_attach::export_statement_spans(&parser_return.program),
+            flag_patterns,
+            gates,
+        },
+        &mut ParseOutputs {
+            extractor: &mut extractor,
+            semantic_usage: &mut semantic_usage,
+            complexity: &mut complexity,
+            flags: &mut flags,
+            parsed_suppressions: &mut parsed_suppressions,
+            degradation: &mut degradation,
+        },
+    );
+
+    degradation.report_to(options.observer, path);
+
+    // The runtime passes read the original syntax even when the JSX retry wins.
+    let program = &parser_return.program;
+    let additional = AdditionalModuleFacts {
+        declaration_merges: std::mem::take(&mut semantic_usage.declaration_merges),
+        federation: crate::federation_runtime::facts_from_program(path, source, program),
+        alchemy: crate::alchemy::extract_alchemy_mains(path, program),
+    };
+    let icon_classes = crate::iconify::IconClassNames::of_script(program);
+    let mut module = assemble_module_info(ModuleAssemblyInput {
+        additional,
+        extractor,
+        file_id,
+        content_hash,
+        parsed_suppressions,
+        semantic_usage,
+        line_offsets,
+        complexity,
+        flags,
+        degradation,
+    });
+    icon_classes.add_to(&mut module);
+    module
+}
+
+/// Inputs shared by the JSX retry and the fallback JSDoc enrichment pass.
+struct JsxRetryOrJsdocInput<'a> {
+    path: &'a Path,
+    parser_source: &'a str,
+    source_type: SourceType,
+    need_complexity: bool,
+    line_offsets: &'a [u32],
+    comments: &'a [Comment],
+    source: &'a str,
+    export_statements: &'a [oxc_span::Span],
+    flag_patterns: Option<&'a FlagPatterns>,
+    gates: crate::module_parse::ExtractionGates,
+}
+
+/// Facts that follow the resolution pass, in the order that the cache stores them.
+#[derive(Default)]
+pub struct AdditionalModuleFacts {
+    pub declaration_merges: Vec<fallow_types::extract::DeclarationMergeFact>,
+    pub federation: Vec<fallow_types::extract::SemanticFact>,
+    pub alchemy: crate::alchemy::AlchemyMains,
+}
+
+struct ModuleAssemblyInput {
+    additional: AdditionalModuleFacts,
+    extractor: ModuleInfoExtractor,
+    file_id: FileId,
+    content_hash: u64,
+    parsed_suppressions: crate::suppress::ParsedSuppressions,
+    semantic_usage: SemanticUsage,
+    line_offsets: Vec<u32>,
+    complexity: Vec<FunctionComplexity>,
+    flags: ExtractedFlags,
+    degradation: ParseDegradation,
+}
+
+/// Compute per-function complexity (with inline-template findings folded in) and
+/// feature-flag uses for the primary parse, honoring `need_complexity`.
+fn compute_primary_complexity_and_flags(
+    program: &Program<'_>,
+    parser_source: &str,
+    inline_template_findings: &[crate::visitor::InlineTemplateFinding],
+    line_offsets: &[u32],
+    need_complexity: bool,
+    flag_patterns: Option<&FlagPatterns>,
+) -> (Vec<FunctionComplexity>, ExtractedFlags) {
+    let mut complexity = if need_complexity {
+        crate::complexity::compute_complexity(program, parser_source, line_offsets)
+    } else {
+        Vec::new()
+    };
+    if need_complexity {
+        append_inline_template_complexity(&mut complexity, inline_template_findings, line_offsets);
+    }
+
+    let flags = flag_patterns.map_or_else(ExtractedFlags::default, |patterns| {
+        crate::flags::extract_flags(program, line_offsets, patterns)
+    });
+    (complexity, flags)
+}
+
+/// Mutable references to the primary-parse outputs a JSX retry replaces wholesale.
+struct ParseOutputs<'a> {
+    extractor: &'a mut ModuleInfoExtractor,
+    semantic_usage: &'a mut SemanticUsage,
+    complexity: &'a mut Vec<FunctionComplexity>,
+    flags: &'a mut ExtractedFlags,
+    parsed_suppressions: &'a mut crate::suppress::ParsedSuppressions,
+    degradation: &'a mut ParseDegradation,
+}
+
+/// Run the JSX retry parse: when it improves extraction, overwrite every
+/// primary-parse output in place; otherwise apply JSDoc tags to the primary
+/// extractor. The retry's own parse already applies JSDoc tags.
+fn apply_jsx_retry_or_jsdoc(input: &JsxRetryOrJsdocInput<'_>, outputs: &mut ParseOutputs<'_>) {
+    let retry_input = JsxRetryInput {
+        path: input.path,
+        source: input.source,
+        parser_source: input.parser_source,
+        source_type: input.source_type,
+        total_extracted: outputs.extractor.exports.len()
+            + outputs.extractor.imports.len()
+            + outputs.extractor.re_exports.len(),
+        need_complexity: input.need_complexity,
+        line_offsets: input.line_offsets,
+        flag_patterns: input.flag_patterns,
+        gates: input.gates,
+        primary_error_count: outputs.degradation.error_count,
+        cjs_shadowed_root_spans: &outputs.extractor.cjs_shadowed_root_spans,
+    };
+    let Some(retry) = parse_with_jsx_retry(&retry_input) else {
+        apply_jsdoc_tags_to_extractor(
+            &mut *outputs.extractor,
+            input.comments,
+            input.source,
+            input.export_statements,
+        );
+        return;
+    };
+    *outputs.extractor = retry.extractor;
+    *outputs.semantic_usage = retry.semantic_usage;
+    *outputs.complexity = retry.complexity;
+    *outputs.flags = retry.flags;
+    *outputs.parsed_suppressions = retry.parsed_suppressions;
+    // The retry parse replaced every primary output, so the primary parse's
+    // diagnostics describe a tree nothing downstream can see any more.
+    *outputs.degradation = retry.degradation;
+}
+
+/// Apply JSDoc visibility tags and JSDoc `import()` type references to the
+/// extractor's exports/imports for the primary (non-retry) parse.
+fn apply_jsdoc_tags_to_extractor(
+    extractor: &mut ModuleInfoExtractor,
+    comments: &[Comment],
+    source: &str,
+    statements: &[oxc_span::Span],
+) {
+    apply_jsdoc_visibility_tags(
+        &mut extractor.exports,
+        &mut extractor.re_exports,
+        comments,
+        source,
+        statements,
+    );
+    crate::jsdoc_deprecated::apply_jsdoc_deprecated_tags(
+        &mut extractor.exports,
+        comments,
+        source,
+        statements,
+    );
+    crate::jsdoc_imports::extract_jsdoc_import_types(&mut extractor.imports, comments, source);
+}
+
+/// Convert the finalized extractor into a `ModuleInfo`, attaching semantic-usage,
+/// line-offset, complexity, and flag-use side data.
+fn assemble_module_info(input: ModuleAssemblyInput) -> ModuleInfo {
+    let ModuleAssemblyInput {
+        additional,
+        extractor,
+        file_id,
+        content_hash,
+        parsed_suppressions,
+        semantic_usage,
+        line_offsets,
+        complexity,
+        flags,
+        degradation,
+    } = input;
+    let mut info = extractor.into_module_info_with_facts(
+        file_id,
+        content_hash,
+        parsed_suppressions,
+        additional,
+    );
+    let mut contracts = semantic_usage.component_contracts;
+    if degradation.error_count > 0 || degradation.panicked {
+        for declaration in &mut contracts.declarations {
+            declaration.incomplete = true;
+        }
+        for invocation in &mut contracts.invocations {
+            invocation.unknown_props = true;
+        }
+    }
+    if !contracts.aliases.is_empty()
+        || !contracts.exports.is_empty()
+        || !contracts.declarations.is_empty()
+        || !contracts.invocations.is_empty()
+        || !contracts.escapes.is_empty()
+        || !contracts.incomplete_frameworks.is_empty()
+        || !contracts.spread_bindings.is_empty()
+    {
+        info.component_contracts = Some(Box::new(contracts));
+    }
+    info.effect_facts = semantic_usage.effect_facts;
+    info.parse_error_count = degradation.error_count;
+    info.module_flags = info.module_flags.with_value(
+        fallow_types::extract::ModuleFlags::PARSE_PANICKED,
+        degradation.panicked,
+    );
+    append_forward_only_import_binding_facts(
+        &mut info,
+        &semantic_usage.import_binding_usage.export_specifier_only,
+    );
+    info.unused_import_bindings = semantic_usage.import_binding_usage.unused;
+    info.type_referenced_import_bindings = semantic_usage.import_binding_usage.type_referenced;
+    info.value_referenced_import_bindings = semantic_usage.import_binding_usage.value_referenced;
+    if !semantic_usage.import_binding_usage.jsx_tag_only.is_empty() {
+        let jsx_tag_only = semantic_usage.import_binding_usage.jsx_tag_only;
+        info.update_react_facts(|facts| {
+            facts.jsx_tag_only_import_bindings = jsx_tag_only;
+        });
+    }
+    info.update_resolver_facts(|facts| {
+        facts
+            .auto_import_candidates
+            .extend(semantic_usage.auto_import_candidates);
+        facts.auto_import_candidates.sort_unstable();
+        facts.auto_import_candidates.dedup();
+    });
+    info.line_offsets = line_offsets.into();
+    info.complexity = complexity;
+    info.flag_uses = flags.flag_uses;
+    info.flag_registry_facts = flags.registry_facts;
+    info
+}
+
+pub fn append_declaration_merge_facts(
+    facts: &mut std::sync::Arc<[fallow_types::extract::SemanticFact]>,
+    mut groups: Vec<fallow_types::extract::DeclarationMergeFact>,
+    byte_offset: u32,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    if byte_offset != 0 {
+        for group in &mut groups {
+            for (start, end) in &mut group.export_spans {
+                *start += byte_offset;
+                *end += byte_offset;
+            }
+        }
+    }
+    let mut merged = std::mem::take(facts).to_vec();
+    merged.extend(
+        groups
+            .into_iter()
+            .map(fallow_types::extract::SemanticFact::DeclarationMerge),
+    );
+    *facts = merged.into();
+}
+
+struct JsxRetryInput<'a> {
+    path: &'a Path,
+    source: &'a str,
+    parser_source: &'a str,
+    source_type: SourceType,
+    total_extracted: usize,
+    need_complexity: bool,
+    line_offsets: &'a [u32],
+    flag_patterns: Option<&'a FlagPatterns>,
+    gates: crate::module_parse::ExtractionGates,
+    primary_error_count: u32,
+    /// The shadowed `exports` and `module` references of the primary parse.
+    /// The retry parses the same text, so the spans match.
+    cjs_shadowed_root_spans: &'a rustc_hash::FxHashSet<Span>,
+}
+
+/// Returns `true` when `source` contains a JSX self-closing or closing tag
+/// marker (`/>` or `</`). Every valid JSX element or fragment contains one.
+fn has_jsx_tag_markers(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    memchr::memmem::find(bytes, b"/>").is_some() || memchr::memmem::find(bytes, b"</").is_some()
+}
+
+fn parse_with_jsx_retry(input: &JsxRetryInput<'_>) -> Option<JsxRetryParse> {
+    // Skip retry on clean primary parses and sources without JSX tag markers.
+    // Valid JSX elements fail non-JSX parsing and contain `/>` or `</`.
+    if input.total_extracted != 0
+        || input.primary_error_count == 0
+        || input.source_type.is_jsx()
+        || input.source_type.is_typescript_definition()
+        || !has_jsx_tag_markers(input.parser_source)
+    {
+        return None;
+    }
+
+    let jsx_type = if input.source_type.is_typescript() {
+        SourceType::tsx()
+    } else {
+        SourceType::jsx()
+    };
+    crate::nesting::parse_jsx_bounded(input.parser_source, || {
+        let allocator = Allocator::default();
+        let retry_return = Parser::new(&allocator, input.parser_source, jsx_type)
+            .with_options(parse_options_for(input.source_type))
+            .parse();
+        let degradation = ParseDegradation::from_parser(&retry_return);
+        let mut extractor = ModuleInfoExtractor::new();
+        extractor.set_route_load_harvest_mode(route_load_harvest_mode_for_path(input.path));
+        // The retry re-parses a `.js`/`.ts` file that turned out to contain JSX, so
+        // the JSX structural walk applies here too.
+        extractor.flags = extractor.flags.with(VisitorFlags::JSX_CAPABLE);
+        extractor.flags = extractor
+            .flags
+            .with_value(VisitorFlags::SKIP_SECURITY, !input.gates.security);
+        extractor
+            .cjs_shadowed_root_spans
+            .clone_from(input.cjs_shadowed_root_spans);
+        extractor.visit_program(&retry_return.program);
+        extractor.resolve_pending_local_export_specifiers();
+        let retry_total =
+            extractor.exports.len() + extractor.imports.len() + extractor.re_exports.len();
+        let retry_is_clean = degradation.error_count == 0 && !degradation.panicked;
+        if retry_total < input.total_extracted
+            || (retry_total == input.total_extracted && !retry_is_clean)
+        {
+            return None;
+        }
+
+        let template_used_imports =
+            collect_glimmer_template_into_extractor(&mut extractor, input.path, input.source);
+        let semantic_usage = compute_semantic_usage_for_extractor_with_mode(
+            &retry_return.program,
+            &mut extractor,
+            &template_used_imports,
+            input.gates,
+        );
+        extractor.resolve_vitest_mock_operations(&semantic_usage.mock_api_reference_spans);
+        let complexity = retry_complexity(
+            input.need_complexity,
+            &retry_return.program,
+            input.parser_source,
+            input.line_offsets,
+            &extractor,
+        );
+        let flags = input
+            .flag_patterns
+            .map_or_else(ExtractedFlags::default, |patterns| {
+                crate::flags::extract_flags(&retry_return.program, input.line_offsets, patterns)
+            });
+        let parsed_suppressions =
+            crate::suppress::parse_suppressions(&retry_return.program.comments, input.source);
+        let export_statements = crate::jsdoc_attach::export_statement_spans(&retry_return.program);
+        apply_jsdoc_visibility_tags(
+            &mut extractor.exports,
+            &mut extractor.re_exports,
+            &retry_return.program.comments,
+            input.source,
+            &export_statements,
+        );
+        crate::jsdoc_deprecated::apply_jsdoc_deprecated_tags(
+            &mut extractor.exports,
+            &retry_return.program.comments,
+            input.source,
+            &export_statements,
+        );
+        crate::jsdoc_imports::extract_jsdoc_import_types(
+            &mut extractor.imports,
+            &retry_return.program.comments,
+            input.source,
+        );
+        Some(JsxRetryParse {
+            extractor,
+            semantic_usage,
+            complexity,
+            flags,
+            parsed_suppressions,
+            degradation,
+        })
+    })
+    .flatten()
+}
+
+fn retry_complexity(
+    need_complexity: bool,
+    program: &Program<'_>,
+    parser_source: &str,
+    line_offsets: &[u32],
+    extractor: &ModuleInfoExtractor,
+) -> Vec<FunctionComplexity> {
+    if !need_complexity {
+        return Vec::new();
+    }
+    let mut complexity =
+        crate::complexity::compute_complexity(program, parser_source, line_offsets);
+    append_inline_template_complexity(
+        &mut complexity,
+        &extractor.inline_template_findings,
+        line_offsets,
+    );
+    complexity
+}
+
+fn parse_non_js_source_to_module(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    need_complexity: bool,
+    gates: crate::module_parse::ExtractionGates,
+) -> Option<ModuleInfo> {
+    if is_sfc_file(path) {
+        return Some(crate::sfc::parse_sfc_to_module_with_mode(
+            file_id,
+            path,
+            source,
+            content_hash,
+            need_complexity,
+            gates,
+        ));
+    }
+    if is_astro_file(path) {
+        return Some(crate::astro::parse_astro_to_module_with_mode(
+            file_id,
+            source,
+            content_hash,
+            need_complexity,
+            gates,
+        ));
+    }
+    if is_mdx_file(path) {
+        return Some(crate::mdx::parse_mdx_to_module_with_mode(
+            file_id,
+            source,
+            content_hash,
+            gates,
+        ));
+    }
+    if is_css_file(path) {
+        return Some(parse_css_to_module(file_id, path, source, content_hash));
+    }
+    if is_graphql_file(path) {
+        return Some(parse_graphql_to_module(file_id, source, content_hash));
+    }
+    if is_html_file(path) {
+        return Some(parse_html_to_module_with_complexity(
+            file_id,
+            source,
+            content_hash,
+            need_complexity,
+        ));
+    }
+    None
+}
+
+/// Scan Glimmer `<template>...</template>` blocks in a `.gts` / `.gjs` file
+/// and fold the result directly into `extractor`. Returns the set of import
+/// local names that the template body credits, so
+/// `compute_import_binding_usage` can skip them when building the unused list.
+///
+/// Mirrors the Angular inline-template path in
+/// `visitor/visit_impl.rs::visit_class`, which pushes
+/// `collect_angular_template_refs(...)` results straight onto
+/// `self.member_accesses`. The Glimmer scan can't run inside the JS visitor
+/// because template bodies are blanked by `strip_glimmer_templates` before
+/// the JS parse. The un-stripped source is only available here in
+/// `parse.rs`, so this is the earliest point we can fold the result in.
+///
+/// `extractor.member_accesses` receives every emitted `MemberAccess`
+/// (including `this.<member>` chain hops that survive even when there are
+/// zero imports; class-member tracking still needs them). Bindings the
+/// template credits are returned, not pushed; the caller threads them into
+/// `compute_import_binding_usage`'s skip-set so the `unused` vector never
+/// names them in the first place. This replaces the previous
+/// `apply_glimmer_template_usage` post-construction `info` mutation and
+/// the `retain` it performed against `unused_import_bindings`.
+fn collect_glimmer_template_into_extractor(
+    extractor: &mut ModuleInfoExtractor,
+    path: &Path,
+    source: &str,
+) -> rustc_hash::FxHashSet<String> {
+    use rustc_hash::FxHashSet;
+
+    if !is_glimmer_file(path) {
+        return FxHashSet::default();
+    }
+    extractor.set_template_reads_root(true);
+    let template_ranges = crate::glimmer::find_template_ranges(source);
+    if template_ranges.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let imported_bindings: FxHashSet<String> = extractor
+        .imports
+        .iter()
+        .filter(|import| !import.local_name().is_empty())
+        .map(|import| import.local_name().to_owned())
+        .collect();
+
+    let usage = crate::sfc_template::glimmer::collect_glimmer_template_usage(
+        source,
+        &template_ranges,
+        &imported_bindings,
+    );
+    extractor.member_accesses.extend(usage.member_accesses);
+    usage.used_bindings
+}
+
+/// Synthesise `<template>` complexity findings for inline `@Component({ template: \`...\` })`
+/// decorators captured by the visitor pass.
+///
+/// The template-complexity scanner returns line/col relative to the template
+/// body itself; we replace those with the host file's line/col for the
+/// matched `@Component`/`@Directive` decorator. Anchoring at the decorator
+/// (rather than the literal's opening backtick) gives a useful jump-to-source
+/// landing inside the decorator block and lets `// fallow-ignore-next-line
+/// complexity` comments placed directly above the decorator suppress the
+/// finding through the existing health-side check, with no extra plumbing.
+fn append_inline_template_complexity(
+    complexity: &mut Vec<fallow_types::extract::FunctionComplexity>,
+    findings: &[crate::visitor::InlineTemplateFinding],
+    line_offsets: &[u32],
+) {
+    for finding in findings {
+        let Some(mut fc) = crate::template_complexity::compute_angular_template_complexity(
+            &finding.template_source,
+        ) else {
+            continue;
+        };
+        let (line, col) =
+            fallow_types::extract::byte_offset_to_line_col(line_offsets, finding.decorator_start);
+        fc.line = line;
+        fc.col = col;
+        complexity.push(fc);
+    }
+}
+
+/// Check if a byte is an identifier-continuation character (alphanumeric or `_`).
+pub const fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+use crate::jsdoc_imports::{
+    advance_jsdoc_brace_stack, scan_jsdoc_import_tags_in, scan_jsdoc_imports_in,
+};
+
+/// Return the byte offset just after the first `tag` in `text` that is not
+/// followed by an identifier character, so `@alpha` does not match `@alphabet`.
+pub fn bare_jsdoc_tag_end(text: &str, tag: &str) -> Option<usize> {
+    text.match_indices(tag)
+        .map(|(idx, _)| idx + tag.len())
+        .find(|&after| after >= text.len() || !is_ident_char(text.as_bytes()[after]))
+}
+
+/// Check if a JSDoc comment body contains a `@public` or `@api public` tag.
+fn has_public_tag(comment_text: &str) -> bool {
+    if bare_jsdoc_tag_end(comment_text, "@public").is_some() {
+        return true;
+    }
+    for (i, _) in comment_text.match_indices("@api") {
+        let after = i + "@api".len();
+        if after < comment_text.len() && !is_ident_char(comment_text.as_bytes()[after]) {
+            let rest = comment_text[after..].trim_start();
+            if rest.starts_with("public") {
+                let after_public = "public".len();
+                if after_public >= rest.len() || !is_ident_char(rest.as_bytes()[after_public]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportBindingUsage {
+    /// The bindings whose only references are local `export { x }`
+    /// specifiers. `append_forward_only_import_binding_facts` reads them.
+    pub export_specifier_only: Vec<String>,
+    /// The bindings whose every reference is a JSX tag name (`<Comp />` or
+    /// `<NS.Comp />`).
+    pub jsx_tag_only: Vec<String>,
+    pub unused: Vec<String>,
+    pub type_referenced: Vec<String>,
+    pub value_referenced: Vec<String>,
+}
+
+/// Reference spans proving module-mock API provenance (issue #2068 / #2082).
+///
+/// `mock_bindings` holds spans of references to a mock-API value binding under
+/// any local name: a `vi` import from `vitest` or `vite-plus/test`, a `jest`
+/// import from `@jest/globals`, or the `jest` global of the Jest environment.
+/// `vitest_namespaces` holds spans of references to an `import * as ns` of a
+/// Vitest module, so `ns.vi.mock(...)` is proven through the namespace.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MockApiReferenceSpans {
+    pub(crate) mock_bindings: rustc_hash::FxHashSet<Span>,
+    pub(crate) vitest_namespaces: rustc_hash::FxHashSet<Span>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SemanticUsage {
+    import_type_uses: crate::import_type_uses::ImportTypeUses,
+    pub import_binding_usage: ImportBindingUsage,
+    pub auto_import_candidates: Vec<String>,
+    /// Names that a type position references and no binding of the program
+    /// declares. An SFC credits another script block's imports with them.
+    pub(crate) unresolved_type_names: Vec<String>,
+    pub declaration_merges: Vec<fallow_types::extract::DeclarationMergeFact>,
+    mock_api_reference_spans: MockApiReferenceSpans,
+    svelte_context_sites: Vec<fallow_types::extract::SvelteContextSite>,
+    module_binding_reference_spans: rustc_hash::FxHashSet<Span>,
+    /// The sink callee roots that resolve to a declared non-import binding.
+    local_sink_callee_roots: rustc_hash::FxHashSet<Span>,
+    /// The callee-use sites whose root identifier hides a value import.
+    local_callee_use_sites: rustc_hash::FxHashSet<u32>,
+    /// The module binding candidate spans that no binding declares.
+    unresolved_reference_spans: rustc_hash::FxHashSet<Span>,
+    /// The value wrapper names, such as `Promise`, of the top-level type bindings.
+    root_value_wrappers: Vec<&'static str>,
+    subclass_binding_reference_spans: rustc_hash::FxHashMap<Span, Span>,
+    subclass_namespace_reference_spans: rustc_hash::FxHashSet<Span>,
+    subclass_immutable_reference_spans: rustc_hash::FxHashSet<Span>,
+    pub(crate) subclass_binding_writes: rustc_hash::FxHashMap<Span, Vec<Span>>,
+    builtin_container_reference_spans: rustc_hash::FxHashSet<Span>,
+    imported_call_reference_spans: rustc_hash::FxHashSet<Span>,
+    /// Value references to runtime ESM import bindings that are not admitted
+    /// call sites, plus admitted calls that initialize a top-level declarator.
+    pub(crate) import_binding_references: Vec<fallow_types::extract::ImportBindingReference>,
+    /// Namespace member uses that a plain member access does not record,
+    /// and the values of object holders that can be exported.
+    namespace_member_uses: Vec<fallow_types::extract::SemanticFact>,
+    /// Non-destructured `require()` bindings nothing in the file references.
+    /// Moved into `import_binding_usage.unused` by
+    /// [`compute_semantic_usage_for_extractor_with_mode`], which is the layer that knows
+    /// which of them the exported form declares.
+    unreferenced_import_equals_bindings: Vec<String>,
+    pub(crate) component_contracts: fallow_types::extract::ComponentContractFacts,
+    pub(crate) effect_facts: Option<Box<fallow_types::extract::EffectFacts>>,
+    shared_state: crate::shared_state::AccessFacts,
+    function_contracts: fallow_types::extract::FunctionContractFacts,
+    /// The `exports` and `module` references that a local binding shadows.
+    pub(crate) cjs_shadowed_root_spans: rustc_hash::FxHashSet<Span>,
+}
+
+/// Move every unreferenced non-destructured `require()` binding into the
+/// unused import-binding list, except exported import-equals declarations.
+///
+/// TypeScript elides an import-equals binding nothing references, exactly as it
+/// elides an unreferenced `import * as X from './x'`, so such a binding must
+/// not credit the target's exports; leaving it out deleted every unused-export
+/// and unused-type row on the target (issue #2365). The edge itself stays, so
+/// the target is still a reachable file, which is what the namespace-import
+/// twin does.
+///
+/// `export import X = require('./x')` is exempt: the binding is the file's
+/// public API and has no local reference by construction, so it keeps the
+/// whole-object credit issue #2373 gives the `import * as X; export { X }`
+/// twin.
+fn report_unreferenced_import_equals_bindings(
+    semantic_usage: &mut SemanticUsage,
+    exported_import_equals_names: &[String],
+) {
+    let unreferenced = std::mem::take(&mut semantic_usage.unreferenced_import_equals_bindings);
+    if unreferenced.is_empty() {
+        return;
+    }
+    let unused = &mut semantic_usage.import_binding_usage.unused;
+    unused.extend(unreferenced.into_iter().filter(|name| {
+        !exported_import_equals_names
+            .iter()
+            .any(|exported| exported == name)
+    }));
+    // One name, one row: the same binding name reaches this list twice when a
+    // file declares it both at root and inside a namespace body, and the graph
+    // reads membership rather than a count.
+    unused.sort_unstable();
+    unused.dedup();
+}
+
+fallow_types::flag_set! {
+    /// Flags for [`semantic_attachment::SemanticReferenceCandidates`].
+    pub(crate) struct CandidateFlags {
+        CALL_FACTS,
+        COMPONENT_CONTRACTS,
+        TEMPLATE_READS_ROOT,
+        /// Whether the extractor recorded a proof type name root, so the pass
+        /// must find the roots that no binding declares.
+        PROOF_ROOTS,
+        /// Whether the program is an SFC script block, so the pass must list
+        /// the value wrapper names that its top-level bindings declare.
+        BLOCK_WRAPPERS,
+        /// Whether the walk recorded CommonJS facts that a local `exports` or
+        /// `module` binding can shadow.
+        CJS_ROOTS,
+    }
+}
+
+#[derive(Default)]
+struct SubclassReferenceSpans {
+    bindings: rustc_hash::FxHashMap<Span, Span>,
+    namespaces: rustc_hash::FxHashSet<Span>,
+    immutable: rustc_hash::FxHashSet<Span>,
+    writes: rustc_hash::FxHashMap<Span, Vec<Span>>,
+    builtin_containers: rustc_hash::FxHashSet<Span>,
+}
+
+fn subclass_reference_spans(
+    semantic: &oxc_semantic::Semantic<'_>,
+    imports: &[ImportInfo],
+    references: semantic_attachment::SemanticReferenceCandidates<'_>,
+) -> SubclassReferenceSpans {
+    use rustc_hash::FxHashSet;
+    let candidates = references.subclass_bindings;
+    let callback_captures = references.callback_captures;
+    let scoping = semantic.scoping();
+    let mut subclass_binding_reference_spans = rustc_hash::FxHashMap::default();
+    let mut subclass_namespace_reference_spans = FxHashSet::default();
+    let mut subclass_immutable_reference_spans = FxHashSet::default();
+    let mut writes = rustc_hash::FxHashMap::default();
+    if !candidates.is_empty() {
+        let namespace_symbols: FxHashSet<_> = imports
+            .iter()
+            .filter(|import| matches!(import.imported_name(), ImportedName::Namespace))
+            .filter_map(|import| {
+                crate::binding_references::admitted_import_symbol(semantic, import)
+            })
+            .collect();
+        for symbol in scoping.symbol_ids() {
+            let mut admitted = false;
+            let immutable = !scoping
+                .get_resolved_references(symbol)
+                .any(|reference| reference.is_write());
+            for reference in scoping.get_resolved_references(symbol) {
+                let AstKind::IdentifierReference(identifier) =
+                    semantic.nodes().kind(reference.node_id())
+                else {
+                    continue;
+                };
+                if !candidates.contains(&identifier.span) {
+                    continue;
+                }
+                admitted |= callback_captures.contains(&identifier.span);
+                subclass_binding_reference_spans
+                    .insert(identifier.span, scoping.symbol_span(symbol));
+                if immutable {
+                    subclass_immutable_reference_spans.insert(identifier.span);
+                }
+                if reference.is_value() && namespace_symbols.contains(&symbol) {
+                    subclass_namespace_reference_spans.insert(identifier.span);
+                }
+            }
+            if admitted && !immutable {
+                let mut spans: Vec<_> = scoping
+                    .get_resolved_references(symbol)
+                    .filter(|reference| reference.is_write())
+                    .filter_map(
+                        |reference| match semantic.nodes().kind(reference.node_id()) {
+                            AstKind::IdentifierReference(identifier) => Some(identifier.span),
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                spans.sort_unstable_by_key(|span| span.start);
+                writes.insert(scoping.symbol_span(symbol), spans);
+            }
+        }
+    }
+
+    let mut builtin_containers = FxHashSet::default();
+    for (name, references) in scoping.root_unresolved_references() {
+        if !matches!(name.as_str(), "Array" | "ReadonlyArray") {
+            continue;
+        }
+        for reference in references {
+            let reference = scoping.get_reference(*reference);
+            if let AstKind::IdentifierReference(identifier) =
+                semantic.nodes().kind(reference.node_id())
+                && candidates.contains(&identifier.span)
+            {
+                builtin_containers.insert(identifier.span);
+            }
+        }
+    }
+    SubclassReferenceSpans {
+        bindings: subclass_binding_reference_spans,
+        namespaces: subclass_namespace_reference_spans,
+        immutable: subclass_immutable_reference_spans,
+        writes,
+        builtin_containers,
+    }
+}
+
+fn sorted_names(names: rustc_hash::FxHashSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort_unstable();
+    names
+}
+
+fn classify_import_usage(
+    semantic: &oxc_semantic::Semantic<'_>,
+    imports: &[ImportInfo],
+    require_namespace_bindings: &[String],
+    template_used: &rustc_hash::FxHashSet<String>,
+) -> (ImportBindingUsage, ImportEqualsClassification) {
+    use rustc_hash::FxHashSet;
+    let binding_usage =
+        collect_binding_reference_usage(semantic, imports, require_namespace_bindings);
+
+    let export_specifier_only =
+        export_specifier_only_bindings(imports, &binding_usage, template_used);
+    let jsx_tag_only = jsx_tag_only_bindings(imports, &binding_usage, template_used);
+    let mut unused = Vec::new();
+    let mut type_referenced_bindings: FxHashSet<String> = FxHashSet::default();
+    let mut value_referenced_bindings: FxHashSet<String> = FxHashSet::default();
+    for import in imports {
+        if import.local_name().is_empty() {
+            continue;
+        }
+        if let Some(flags) = binding_usage
+            .get(import.local_name())
+            .filter(|flags| flags.contains(BindingReferenceFlags::FOUND))
+        {
+            if !flags.contains(BindingReferenceFlags::HAS_REFERENCES) {
+                if !template_used.contains(import.local_name()) {
+                    unused.push(import.local_name().to_owned());
+                }
+                continue;
+            }
+
+            if flags.contains(BindingReferenceFlags::HAS_TYPE_REFERENCES) {
+                type_referenced_bindings.insert(import.local_name().to_owned());
+            }
+            if flags.contains(BindingReferenceFlags::HAS_VALUE_REFERENCES) {
+                value_referenced_bindings.insert(import.local_name().to_owned());
+            }
+        }
+    }
+
+    let import_equals = classify_import_equals_bindings(
+        &binding_usage,
+        require_namespace_bindings,
+        template_used,
+        &mut type_referenced_bindings,
+        &mut value_referenced_bindings,
+    );
+
+    unused.sort_unstable();
+
+    let type_referenced_bindings = sorted_names(type_referenced_bindings);
+    let value_referenced_bindings = sorted_names(value_referenced_bindings);
+    (
+        ImportBindingUsage {
+            export_specifier_only,
+            jsx_tag_only,
+            unused,
+            type_referenced: type_referenced_bindings,
+            value_referenced: value_referenced_bindings,
+        },
+        import_equals,
+    )
+}
+
+fn compute_semantic_usage_with_candidates(
+    program: &Program<'_>,
+    imports: &[ImportInfo],
+    exports: &[ExportInfo],
+    require_namespace_bindings: &[String],
+    template_used: &rustc_hash::FxHashSet<String>,
+    candidates: semantic_attachment::SemanticReferenceCandidates<'_>,
+) -> SemanticUsage {
+    use oxc_semantic::SemanticBuilder;
+
+    let semantic_ret = SemanticBuilder::new().with_build_nodes(true).build(program);
+    let semantic = semantic_ret.semantic;
+    let scoping = semantic.scoping();
+    let root_scope = scoping.root_scope_id();
+
+    let (import_binding_usage, import_equals) = classify_import_usage(
+        &semantic,
+        imports,
+        require_namespace_bindings,
+        template_used,
+    );
+    let mock_api_reference_spans = compute_mock_api_reference_spans(&semantic, imports, root_scope);
+    let module_binding_reference_spans =
+        module_binding_reference_spans(&semantic, candidates.module_bindings);
+    let (unresolved_reference_spans, root_value_wrappers) =
+        proof_scope_facts(&semantic, &candidates);
+    let subclass = subclass_reference_spans(&semantic, imports, candidates);
+
+    let (imported_call_reference_spans, import_binding_references) =
+        imported_call_facts(&semantic, imports, exports, candidates.imported_calls);
+    let (auto_import_candidates, unresolved_type_names) = compute_root_unresolved_names(scoping);
+    let flags = candidates.flags;
+    let namespace_member_uses = crate::namespace_member_uses::collect(
+        &semantic,
+        crate::namespace_member_uses::UseRoots {
+            imports,
+            exports,
+            loaded_bindings: candidates.loaded_bindings,
+            template_reads_root: flags.contains(CandidateFlags::TEMPLATE_READS_ROOT),
+        },
+    );
+    SemanticUsage {
+        import_type_uses: crate::import_type_uses::collect(&semantic, imports, flags),
+        import_binding_usage,
+        auto_import_candidates,
+        unresolved_type_names,
+        declaration_merges: declaration_merge_facts(&semantic),
+        mock_api_reference_spans,
+        svelte_context_sites: svelte_context::collect(&semantic, imports),
+        module_binding_reference_spans,
+        local_sink_callee_roots: local_callee_roots(&semantic, candidates.sink_callee_roots),
+        local_callee_use_sites: local_callee_use_sites(&semantic, imports, &candidates.callee_uses),
+        unresolved_reference_spans,
+        root_value_wrappers,
+        subclass_binding_reference_spans: subclass.bindings,
+        subclass_namespace_reference_spans: subclass.namespaces,
+        subclass_immutable_reference_spans: subclass.immutable,
+        subclass_binding_writes: subclass.writes,
+        builtin_container_reference_spans: subclass.builtin_containers,
+        imported_call_reference_spans,
+        import_binding_references,
+        namespace_member_uses,
+        unreferenced_import_equals_bindings: import_equals.unreferenced,
+        component_contracts: if flags.contains(CandidateFlags::COMPONENT_CONTRACTS) {
+            crate::component_contracts::collect(&semantic, imports, exports)
+        } else {
+            fallow_types::extract::ComponentContractFacts::default()
+        },
+        effect_facts: crate::effect_facts::collect(&semantic, program, imports, exports),
+        shared_state: crate::shared_state::collect(&semantic, imports, candidates.mode),
+        cjs_shadowed_root_spans: cjs_roots::shadowed_spans(
+            &semantic,
+            flags.contains(CandidateFlags::CJS_ROOTS),
+        ),
+        function_contracts: if flags.contains(CandidateFlags::CALL_FACTS) {
+            let opaque = crate::function_contracts::OpaqueLoadInput {
+                loads: candidates.opaque_loads,
+                template_reads_root: flags.contains(CandidateFlags::TEMPLATE_READS_ROOT),
+            };
+            crate::function_contracts::collect(&semantic, program, imports, &opaque)
+        } else {
+            fallow_types::extract::FunctionContractFacts::default()
+        },
+    }
+}
+
+/// The admitted imported call sites, and the import binding references that
+/// are not such a call site.
+fn imported_call_facts(
+    semantic: &oxc_semantic::Semantic<'_>,
+    imports: &[ImportInfo],
+    exports: &[ExportInfo],
+    candidates: &rustc_hash::FxHashSet<Span>,
+) -> (
+    rustc_hash::FxHashSet<Span>,
+    Vec<fallow_types::extract::ImportBindingReference>,
+) {
+    let spans = imported_call_reference_spans(semantic, imports, candidates);
+    let references = crate::binding_references::collect(semantic, imports, exports, &spans);
+    (spans, references)
+}
+
+/// Verdicts [`classify_import_equals_bindings`] reaches per binding name.
+#[derive(Default)]
+struct ImportEqualsClassification {
+    /// Names with no resolved reference anywhere in the file.
+    unreferenced: Vec<String>,
+}
+
+/// Classify non-destructured `require()` bindings for type and value usage and
+/// report which names nothing in the file references.
+///
+/// The binding lives in both the type and the value namespace, the same way
+/// `import * as X from './y'` does, but the require path records it outside
+/// `imports`, so the caller's `imports` loop never sees it. Without a
+/// type-space entry, `X.SomeType` in an annotation leaves the target's type
+/// exports uncredited (issue #2365).
+///
+/// A name with no resolved reference is returned as unreferenced, the same
+/// verdict the `imports` loop reaches for an unreferenced `import * as X`: the
+/// declaration is erased by TypeScript, so it must not buy the target a
+/// whole-object credit. A name used only by a framework template is referenced,
+/// matching the `template_used` skip the `imports` loop applies.
+///
+fn classify_import_equals_bindings(
+    binding_usage: &rustc_hash::FxHashMap<&str, BindingReferenceFlags>,
+    import_equals_bindings: &[String],
+    template_used: &rustc_hash::FxHashSet<String>,
+    type_referenced_bindings: &mut rustc_hash::FxHashSet<String>,
+    value_referenced_bindings: &mut rustc_hash::FxHashSet<String>,
+) -> ImportEqualsClassification {
+    if import_equals_bindings.is_empty() {
+        return ImportEqualsClassification::default();
+    }
+
+    let mut classification = ImportEqualsClassification::default();
+    for local_name in import_equals_bindings {
+        if local_name.is_empty() {
+            continue;
+        }
+        let Some(flags) = binding_usage
+            .get(local_name.as_str())
+            .filter(|flags| flags.contains(BindingReferenceFlags::FOUND))
+        else {
+            continue;
+        };
+        if !flags.contains(BindingReferenceFlags::HAS_REFERENCES) {
+            if !template_used.contains(local_name) {
+                classification.unreferenced.push(local_name.clone());
+            }
+            continue;
+        }
+        if flags.contains(BindingReferenceFlags::HAS_TYPE_REFERENCES) {
+            type_referenced_bindings.insert(local_name.clone());
+        }
+        if flags.contains(BindingReferenceFlags::HAS_VALUE_REFERENCES) {
+            value_referenced_bindings.insert(local_name.clone());
+        }
+    }
+    classification
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeDeclarationKind {
+    Interface,
+    Class,
+    Function,
+    Enum,
+    Namespace,
+}
+
+fn declaration_merge_facts(
+    semantic: &oxc_semantic::Semantic<'_>,
+) -> Vec<fallow_types::extract::DeclarationMergeFact> {
+    use fallow_types::extract::DeclarationMergeFact;
+
+    let scoping = semantic.scoping();
+    let mut groups = Vec::new();
+    for symbol_id in scoping.symbol_ids() {
+        if scoping.symbol_redeclarations(symbol_id).is_empty() {
+            continue;
+        }
+        let declarations: Vec<_> = scoping
+            .symbol_declarations(symbol_id)
+            .filter_map(|node_id| merge_declaration(semantic.nodes().kind(node_id)))
+            .collect();
+        if declarations.len() < 2 {
+            continue;
+        }
+        let mut selected = Vec::new();
+        for (index, (kind, span)) in declarations.iter().enumerate() {
+            // Self-compatible kinds (interface, enum, namespace) would otherwise
+            // always select themselves, grouping declarations that cannot merge
+            // with each other (`interface Foo` plus `enum Foo`).
+            if declarations
+                .iter()
+                .enumerate()
+                .any(|(other_index, (other, _))| {
+                    other_index != index && compatible_merge(*kind, *other)
+                })
+            {
+                selected.push((span.start, span.end));
+            }
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        if selected.len() > 1 {
+            groups.push(DeclarationMergeFact {
+                export_spans: selected,
+            });
+        }
+    }
+    groups.sort_unstable_by_key(|group| group.export_spans[0]);
+    groups
+}
+
+fn merge_declaration(kind: AstKind<'_>) -> Option<(MergeDeclarationKind, Span)> {
+    match kind {
+        AstKind::TSInterfaceDeclaration(declaration) => {
+            Some((MergeDeclarationKind::Interface, declaration.id.span))
+        }
+        AstKind::Class(declaration) => declaration
+            .id
+            .as_ref()
+            .map(|id| (MergeDeclarationKind::Class, id.span)),
+        AstKind::Function(declaration) => declaration
+            .id
+            .as_ref()
+            .map(|id| (MergeDeclarationKind::Function, id.span)),
+        AstKind::TSEnumDeclaration(declaration) if !declaration.r#const => {
+            Some((MergeDeclarationKind::Enum, declaration.id.span))
+        }
+        AstKind::TSNamespaceDeclaration(declaration) => {
+            Some((MergeDeclarationKind::Namespace, declaration.id.span))
+        }
+        _ => None,
+    }
+}
+
+const fn compatible_merge(left: MergeDeclarationKind, right: MergeDeclarationKind) -> bool {
+    use MergeDeclarationKind::{Class, Enum, Function, Interface, Namespace};
+
+    matches!(
+        (left, right),
+        (Interface, Interface | Class | Namespace)
+            | (Class, Interface | Namespace)
+            | (Function, Namespace)
+            | (Enum, Enum | Namespace)
+            | (Namespace, Interface | Class | Function | Enum | Namespace)
+    )
+}
+
+/// Use `oxc_semantic` to summarize how import bindings are referenced in the file.
+///
+/// An import like `import { foo } from './utils'` where `foo` is never used
+/// anywhere in the file should not count as a reference to the `foo` export.
+/// This improves unused-export detection precision.
+///
+/// `template_used` lets framework template scanners (Glimmer `<template>`
+/// blocks today; Vue/Svelte SFCs will follow) credit imports referenced only
+/// in markup that `oxc_semantic` cannot see. Names in the set are filtered
+/// out of the `unused` result before it is built. Pass `&FxHashSet::default()`
+/// when no template scan applies.
+///
+/// Note: `get_resolved_references` counts both value-context and type-context
+/// references. A value import used only as a type annotation (`const x: Foo`)
+/// will have a type-position reference and will NOT appear in the unused list.
+/// This is correct: `import { Foo }` (without `type`) may be needed at runtime.
+///
+/// `import_equals_bindings` carries the `import X = require('./x')` locals the
+/// extractor collected for the same program. They live outside `imports`, so
+/// without them the require-derived lane would be absent on this path and such
+/// a binding would keep crediting its target on a script the caller re-parses
+/// (a Vue `generic="..."` block). Pass `&[]` when the program has none.
+///
+/// The result also carries the names that the program uses but does not
+/// declare, so an SFC can credit the imports of another script block.
+pub fn compute_import_binding_usage(
+    program: &Program<'_>,
+    imports: &[ImportInfo],
+    import_equals_bindings: &[String],
+    template_used: &rustc_hash::FxHashSet<String>,
+) -> SemanticUsage {
+    let mut semantic_usage = compute_semantic_usage_with_candidates(
+        program,
+        imports,
+        &[],
+        import_equals_bindings,
+        template_used,
+        semantic_attachment::SemanticReferenceCandidates {
+            mode: fallow_types::shared_state::ExtractionMode::Standard,
+            // Only the import binding usage of this probe has a reader.
+            flags: CandidateFlags::COMPONENT_CONTRACTS,
+            module_bindings: &rustc_hash::FxHashSet::default(),
+            subclass_bindings: &rustc_hash::FxHashSet::default(),
+            callback_captures: &rustc_hash::FxHashSet::default(),
+            imported_calls: &rustc_hash::FxHashSet::default(),
+            opaque_loads: &rustc_hash::FxHashSet::default(),
+            loaded_bindings: &rustc_hash::FxHashSet::default(),
+            sink_callee_roots: &[],
+            callee_uses: semantic_attachment::CalleeUseScope {
+                uses: &[],
+                root_starts: &[],
+                sfc_block: false,
+            },
+        },
+    );
+    // The exported form is exempt, exactly as it is on the extractor path, but
+    // `export import X = require('./x')` is not a `<script setup>` spelling: no
+    // name is exempted here.
+    report_unreferenced_import_equals_bindings(&mut semantic_usage, &[]);
+    semantic_usage
+}
+
+#[cfg(test)]
+#[path = "parse_tests.rs"]
+mod tests;

@@ -1,0 +1,634 @@
+#[cfg(test)]
+use std::ffi::OsStr;
+
+use crate::similar_code_cli::{SimilarCodeCacheSubcommand, SimilarCodeSubcommand};
+use crate::{Cli, Command};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimilarCodeHelpTarget {
+    Discovery,
+    Status,
+    Setup,
+    Inspect,
+    Review,
+    Cache,
+    CacheClear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimilarCodeInvocation {
+    Discovery,
+    Status,
+    Setup,
+    Inspect,
+    Review,
+    CacheClear,
+}
+
+impl SimilarCodeInvocation {
+    fn from_command(command: &Command) -> Option<Self> {
+        let Command::SimilarCode { subcommand, .. } = command else {
+            return None;
+        };
+        Some(match subcommand {
+            None => Self::Discovery,
+            Some(SimilarCodeSubcommand::Status) => Self::Status,
+            Some(SimilarCodeSubcommand::Setup { .. }) => Self::Setup,
+            Some(SimilarCodeSubcommand::Inspect { .. }) => Self::Inspect,
+            Some(SimilarCodeSubcommand::Review { .. }) => Self::Review,
+            Some(SimilarCodeSubcommand::Cache {
+                subcommand: SimilarCodeCacheSubcommand::Clear { .. },
+            }) => Self::CacheClear,
+        })
+    }
+
+    const fn allows_project_options(self) -> bool {
+        matches!(self, Self::Discovery | Self::Inspect | Self::CacheClear)
+    }
+
+    const fn allows_analysis_options(self) -> bool {
+        matches!(self, Self::Discovery)
+    }
+
+    const fn allows_output_file(self) -> bool {
+        matches!(self, Self::Discovery | Self::Inspect | Self::Review)
+    }
+}
+
+/// Return the first explicitly unsupported root or similar-code option.
+/// Presentation options (`format`, `pretty`, and `quiet`) are valid for every
+/// target. Every other option is admitted by the target-specific groups below.
+pub fn unsupported_similar_code_option(cli: &Cli) -> Option<&'static str> {
+    let command = cli.command.as_ref()?;
+    let invocation = SimilarCodeInvocation::from_command(command)?;
+    let project = invocation.allows_project_options();
+    let analysis = invocation.allows_analysis_options();
+
+    let project_options = [
+        (cli.root.is_some(), "--root"),
+        (cli.config.is_some(), "--config"),
+        (cli.allow_remote_extends, "--allow-remote-extends"),
+    ];
+    let analysis_options = [
+        (cli.no_cache, "--no-cache"),
+        (cli.threads.is_some(), "--threads"),
+        (cli.changed_since.is_some(), "--changed-since"),
+        (cli.diff_file.is_some(), "--diff-file"),
+        (cli.diff_stdin, "--diff-stdin"),
+        (cli.max_file_size.is_some(), "--max-file-size"),
+        (cli.workspace.is_some(), "--workspace"),
+        (cli.changed_workspaces.is_some(), "--changed-workspaces"),
+        (cli.explain, "--explain"),
+    ];
+    let output_options = [(cli.output_file.is_some(), "--output-file")];
+    let global = [
+        (!project, project_options.as_slice()),
+        (!analysis, analysis_options.as_slice()),
+        (!invocation.allows_output_file(), output_options.as_slice()),
+    ];
+    if let Some(flag) = first_given_option(&global) {
+        return Some(flag);
+    }
+
+    if let Some(flag) = first_bare_run_option(cli) {
+        return Some(flag);
+    }
+
+    let Command::SimilarCode {
+        threshold,
+        min_lines,
+        top,
+        file,
+        ..
+    } = command
+    else {
+        unreachable!("invocation was derived from similar-code")
+    };
+    let command_options = [
+        (threshold.is_some(), "--threshold"),
+        (min_lines.is_some(), "--min-lines"),
+        (top.is_some(), "--top"),
+        (!file.is_empty(), "--file"),
+    ];
+    first_given_option(&[(!analysis, command_options.as_slice())])
+}
+
+/// The first option that is given in a group that the invocation rejects.
+/// Each group is `(rejected, [(given, flag)])`, in the order of the checks.
+fn first_given_option(groups: &[(bool, &[(bool, &'static str)])]) -> Option<&'static str> {
+    groups
+        .iter()
+        .filter(|(rejected, _)| *rejected)
+        .flat_map(|(_, options)| options.iter())
+        .find(|(given, _)| *given)
+        .map(|(_, flag)| *flag)
+}
+
+/// The first option of the bare run on the command line. A subcommand that
+/// reads none of them rejects them. [`crate::global_option_support`] covers
+/// the global options.
+pub fn first_bare_run_option(cli: &Cli) -> Option<&'static str> {
+    [
+        (cli.production_dead_code, "--production-dead-code"),
+        (cli.production_health, "--production-health"),
+        (cli.production_duplication, "--production-duplication"),
+        (!cli.only.is_empty(), "--only-analyses"),
+        (!cli.skip.is_empty(), "--skip-analyses"),
+    ]
+    .into_iter()
+    .find_map(|(used, flag)| used.then_some(flag))
+}
+
+#[cfg(test)]
+fn similar_code_help_target<I, S>(args: I) -> Option<SimilarCodeHelpTarget>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect();
+
+    if args.first().is_some_and(|arg| arg == "help") {
+        if args.get(1).is_none_or(|arg| arg != "similar-code") {
+            return None;
+        }
+        let path = command_tokens(&args[2..])
+            .into_iter()
+            .map(|(_, arg)| arg)
+            .collect::<Vec<_>>();
+        return Some(target_from_path(&path));
+    }
+
+    let command_tokens = command_tokens(&args);
+    let similar_code_token_index = command_tokens
+        .iter()
+        .position(|(_, arg)| *arg == "similar-code")?;
+    let similar_code_arg_index = command_tokens[similar_code_token_index].0;
+    if !args[similar_code_arg_index + 1..]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        return None;
+    }
+    let path = command_tokens[similar_code_token_index + 1..]
+        .iter()
+        .map(|(_, arg)| *arg)
+        .collect::<Vec<_>>();
+    Some(target_from_path(&path))
+}
+
+#[cfg(test)]
+fn target_from_path(args: &[&str]) -> SimilarCodeHelpTarget {
+    let first_subcommand = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "setup" | "inspect" | "review" | "cache"));
+    match first_subcommand.map(|index| (args[index], &args[index + 1..])) {
+        Some(("status", _)) => SimilarCodeHelpTarget::Status,
+        Some(("setup", _)) => SimilarCodeHelpTarget::Setup,
+        Some(("inspect", _)) => SimilarCodeHelpTarget::Inspect,
+        Some(("review", _)) => SimilarCodeHelpTarget::Review,
+        Some(("cache", rest)) if rest.contains(&"clear") => SimilarCodeHelpTarget::CacheClear,
+        Some(("cache", _)) => SimilarCodeHelpTarget::Cache,
+        _ => SimilarCodeHelpTarget::Discovery,
+    }
+}
+
+#[cfg(test)]
+fn command_tokens(args: &[String]) -> Vec<(usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut skip_value = false;
+    for (index, arg) in args.iter().enumerate() {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if option_consumes_next(arg) {
+            skip_value = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        tokens.push((index, arg.as_str()));
+    }
+    tokens
+}
+
+#[cfg(test)]
+fn option_consumes_next(arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    matches!(
+        arg,
+        "-r" | "--root"
+            | "-c"
+            | "--config"
+            | "-f"
+            | "--format"
+            | "--output"
+            | "--threads"
+            | "--changed-since"
+            | "--base"
+            | "--diff-file"
+            | "--churn-file"
+            | "--max-file-size"
+            | "--baseline"
+            | "--baseline-mode"
+            | "--parent-run"
+            | "--save-baseline"
+            | "--baseline-base"
+            | "-w"
+            | "--workspace"
+            | "--changed-workspaces"
+            | "--group-by"
+            | "--sarif-file"
+            | "-o"
+            | "--output-file"
+            | "--report-path-prefix"
+            | "--annotations-path-prefix"
+            | "--tolerance"
+            | "--regression-baseline"
+            | "--save-regression-baseline"
+            | "--only-analyses"
+            | "--skip-analyses"
+            | "--save-snapshot"
+            | "--coverage"
+            | "--coverage-root"
+            | "--type-aware-project"
+            | "--type-aware-require"
+            | "--threshold"
+            | "--min-lines"
+            | "--top"
+            | "--file"
+            | "--candidates"
+            | "--verdicts"
+    )
+}
+
+pub fn render_similar_code_help(target: SimilarCodeHelpTarget) -> &'static str {
+    match target {
+        SimilarCodeHelpTarget::Discovery => DISCOVERY_HELP,
+        SimilarCodeHelpTarget::Status => STATUS_HELP,
+        SimilarCodeHelpTarget::Setup => SETUP_HELP,
+        SimilarCodeHelpTarget::Inspect => INSPECT_HELP,
+        SimilarCodeHelpTarget::Review => REVIEW_HELP,
+        SimilarCodeHelpTarget::Cache => CACHE_HELP,
+        SimilarCodeHelpTarget::CacheClear => CACHE_CLEAR_HELP,
+    }
+}
+
+const DISCOVERY_HELP: &str = "\
+Find semantically similar functions with a pinned local model (opt-in).
+
+Usage: fallow similar-code [OPTIONS] [COMMAND]
+
+Commands:
+  status   Show exact companion and pinned-model readiness
+  setup    Download and verify the pinned local model
+  inspect  Reproduce and inspect one unverified candidate
+  review   Join candidate JSON with a separate verdict document
+  cache    Manage the user-local, project-namespaced vector cache
+  help     Print this message or the help of a command
+
+Options:
+  -r, --root <ROOT>                       Project root directory
+  -c, --config <CONFIG>                   Path to config file
+      --allow-remote-extends              Allow trusted config files to extend HTTPS URLs
+  -f, --format <FORMAT>                   Output format: human or json [default: human]
+      --pretty                            Indent JSON output
+  -q, --quiet                             Suppress progress and cold-run guidance
+      --no-cache                          Disable incremental vector caching
+      --threads <THREADS>                 Number of parser threads
+      --changed-since <REF>               Report pairs touching files changed since this git ref
+      --diff-file <PATH>                  Unified diff for line-level scoping
+      --diff-stdin                        Read the unified diff from stdin
+  -w, --workspace <WORKSPACE>             Scope output to selected workspaces
+      --changed-workspaces <REF>          Scope output to workspaces touched since this git ref
+      --max-file-size <MB>                Skip source files larger than this many megabytes
+      --threshold <0..1>                  Minimum cosine similarity retained
+      --min-lines <N>                     Minimum source lines per extracted function
+      --top <N>                           Cap displayed candidates after comparison
+      --file <PATH>                       Report pairs touching these project-relative files
+  -o, --output-file <PATH>                Write the report to a file instead of stdout
+  -h, --help                              Print help
+";
+
+const STATUS_HELP: &str = "\
+Show exact companion and pinned-model readiness without reading project source.
+
+Usage: fallow similar-code status [OPTIONS]
+
+Options:
+  -f, --format <FORMAT>  Output format: human or json [default: human]
+      --pretty           Indent JSON output
+  -q, --quiet            Suppress progress output
+  -h, --help             Print help
+";
+
+const SETUP_HELP: &str = "\
+Download and verify the pinned local model after explicit confirmation.
+
+Usage: fallow similar-code setup --local [OPTIONS]
+
+Options:
+      --local            Confirm setup for the first-party pinned local model
+      --yes              Confirm non-interactively
+  -f, --format <FORMAT>  Output format: human or json [default: human]
+      --pretty           Indent JSON output
+  -q, --quiet            Suppress progress output
+  -h, --help             Print help
+";
+
+const INSPECT_HELP: &str = "\
+Reproduce and inspect one unverified candidate with bounded source evidence.
+
+Usage: fallow similar-code [OPTIONS] inspect <CANDIDATE_ID> --candidates <PATH>
+
+Arguments:
+  <CANDIDATE_ID>  Snapshot-stable candidate identity from fallow similar-code
+
+Options:
+  -r, --root <ROOT>                       Project root directory
+  -c, --config <CONFIG>                   Path to config file
+      --allow-remote-extends              Allow trusted config files to extend HTTPS URLs
+      --candidates <PATH>                 Raw discovery JSON containing this candidate
+  -f, --format <FORMAT>                   Output format: human or json [default: human]
+      --pretty                            Indent JSON output
+  -q, --quiet                             Suppress progress output
+  -o, --output-file <PATH>                Write the report to a file instead of stdout
+  -h, --help                              Print help
+";
+
+const REVIEW_HELP: &str = "\
+Join candidate JSON with a separate human or agent verdict document.
+
+Usage: fallow similar-code review --candidates <PATH> --verdicts <PATH> [OPTIONS]
+
+Options:
+      --candidates <PATH>                     Raw fallow similar-code JSON document
+      --verdicts <PATH>                       Versioned verdict JSON document
+      --require-verdict-for-each-candidate    Fail unless every candidate has a safe verdict match
+      --check-runtime                         Check each equivalence claim on recorded inputs (runs project code)
+  -f, --format <FORMAT>                       Output format: human or json [default: human]
+      --pretty                                Indent JSON output
+  -q, --quiet                                 Suppress progress output
+  -o, --output-file <PATH>                    Write the report to a file instead of stdout
+  -h, --help                                  Print help
+";
+
+const CACHE_HELP: &str = "\
+Manage the user-local, project-namespaced vector cache. Model artifacts are unaffected.
+
+Usage: fallow similar-code cache <COMMAND>
+
+Commands:
+  clear  Remove cached vectors after explicit confirmation
+  help   Print this message or the help of a command
+
+Options:
+  -h, --help  Print help
+";
+
+const CACHE_CLEAR_HELP: &str = "\
+Remove cached vectors after explicit confirmation.
+
+Usage: fallow similar-code cache clear --yes [OPTIONS]
+
+Options:
+  -r, --root <ROOT>          Project root directory
+  -c, --config <CONFIG>      Path to config file
+      --allow-remote-extends Allow trusted config files to extend HTTPS URLs
+      --yes                  Confirm deletion of derived vectors
+  -f, --format <FORMAT>      Output format: human or json [default: human]
+      --pretty               Indent JSON output
+  -q, --quiet                Suppress progress output
+  -h, --help                 Print help
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn detects_parent_and_nested_help_forms() {
+        assert_eq!(
+            similar_code_help_target(["similar-code", "--help"]),
+            Some(SimilarCodeHelpTarget::Discovery)
+        );
+        assert_eq!(
+            similar_code_help_target(["help", "similar-code", "review"]),
+            Some(SimilarCodeHelpTarget::Review)
+        );
+        assert_eq!(
+            similar_code_help_target(["similar-code", "cache", "clear", "-h"]),
+            Some(SimilarCodeHelpTarget::CacheClear)
+        );
+        assert_eq!(similar_code_help_target(["security", "--help"]), None);
+        assert_eq!(
+            similar_code_help_target(["similar-code", "--file", "status", "--help"]),
+            Some(SimilarCodeHelpTarget::Discovery)
+        );
+        assert_eq!(
+            similar_code_help_target(["--config", "similar-code", "security", "--help"]),
+            None
+        );
+        assert_eq!(similar_code_help_target(["--help", "similar-code"]), None);
+    }
+
+    #[test]
+    fn every_help_surface_has_a_closed_format_set() {
+        for target in [
+            SimilarCodeHelpTarget::Discovery,
+            SimilarCodeHelpTarget::Status,
+            SimilarCodeHelpTarget::Setup,
+            SimilarCodeHelpTarget::Inspect,
+            SimilarCodeHelpTarget::Review,
+            SimilarCodeHelpTarget::CacheClear,
+        ] {
+            let help = render_similar_code_help(target);
+            assert!(help.contains("human or json"));
+            for unsupported in [
+                "sarif",
+                "codeclimate",
+                "markdown",
+                "--ci",
+                "--baseline",
+                "--duplication",
+            ] {
+                assert!(
+                    !help.contains(unsupported),
+                    "unexpected {unsupported} in:\n{help}"
+                );
+            }
+        }
+    }
+
+    /// Assert that `expected` is the first option that a `similar-code`
+    /// command line rejects. The global option table rejects the global
+    /// options that no similar-code command uses, and
+    /// `unsupported_similar_code_option` rejects the others.
+    fn assert_rejects(argv: &[&str], expected: &str) {
+        let cli = Cli::try_parse_from(argv).expect("global option parses before validation");
+        let root = <Cli as clap::CommandFactory>::command();
+        let matches = root
+            .clone()
+            .try_get_matches_from(argv)
+            .expect("global option parses before validation");
+        let table_rejects =
+            crate::global_option_support::option_support(expected).is_some_and(|row| {
+                matches!(
+                    row.support_for("similar-code"),
+                    crate::global_option_support::Support::Rejected { .. }
+                )
+            });
+        if table_rejects {
+            assert_eq!(
+                crate::global_option_support::rejected_option(
+                    &root,
+                    &matches,
+                    fallow_config::OutputFormat::Human,
+                    None,
+                ),
+                Some(format!(
+                    "{expected} is not valid with this `fallow similar-code` command."
+                )),
+                "{argv:?}"
+            );
+        } else {
+            assert_eq!(
+                unsupported_similar_code_option(&cli),
+                Some(expected),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_irrelevant_analysis_options_for_each_target() {
+        for (argv, expected) in [
+            (
+                vec![
+                    "fallow",
+                    "similar-code",
+                    "review",
+                    "--candidates",
+                    "c.json",
+                    "--verdicts",
+                    "v.json",
+                    "--baseline",
+                    "base.json",
+                ],
+                "--baseline",
+            ),
+            (
+                vec!["fallow", "similar-code", "status", "--root", "."],
+                "--root",
+            ),
+            (
+                vec!["fallow", "similar-code", "setup", "--local", "--no-cache"],
+                "--no-cache",
+            ),
+            (
+                vec![
+                    "fallow",
+                    "similar-code",
+                    "cache",
+                    "clear",
+                    "--yes",
+                    "--threads",
+                    "2",
+                ],
+                "--threads",
+            ),
+            (
+                vec![
+                    "fallow",
+                    "similar-code",
+                    "review",
+                    "--candidates",
+                    "c.json",
+                    "--verdicts",
+                    "v.json",
+                    "--tolerance",
+                    "0",
+                ],
+                "--tolerance",
+            ),
+        ] {
+            assert_rejects(&argv, expected);
+        }
+    }
+
+    #[test]
+    fn accepts_each_targets_explicit_option_set() {
+        for argv in [
+            vec![
+                "fallow",
+                "similar-code",
+                "--root",
+                ".",
+                "--config",
+                "fallow.toml",
+                "--no-cache",
+                "--threads",
+                "2",
+                "--changed-since",
+                "main",
+                "--workspace",
+                "app",
+                "--threshold",
+                "0.8",
+                "--min-lines",
+                "3",
+                "--top",
+                "10",
+                "--file",
+                "src/a.ts",
+                "--format",
+                "json",
+                "--quiet",
+                "--output-file",
+                "out.json",
+            ],
+            vec![
+                "fallow",
+                "similar-code",
+                "--root",
+                ".",
+                "inspect",
+                "candidate-id",
+                "--candidates",
+                "candidates.json",
+            ],
+            vec![
+                "fallow",
+                "similar-code",
+                "review",
+                "--candidates",
+                "c.json",
+                "--verdicts",
+                "v.json",
+                "--output-file",
+                "review.txt",
+            ],
+            vec!["fallow", "similar-code", "status", "--format", "json"],
+            vec!["fallow", "similar-code", "setup", "--local", "--yes"],
+            vec![
+                "fallow",
+                "similar-code",
+                "--root",
+                ".",
+                "cache",
+                "clear",
+                "--yes",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("supported invocation parses");
+            assert_eq!(unsupported_similar_code_option(&cli), None);
+        }
+    }
+}
