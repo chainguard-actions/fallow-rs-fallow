@@ -1,0 +1,2527 @@
+use std::path::{Component, Path, PathBuf};
+
+use super::{
+    default_index::{PackageFiles, apply_default_fallback},
+    output_entry_source::LazyTsconfigOutputMap,
+    project_read,
+    source_probe::{
+        has_non_runnable_extension, probe_directory_index_where, probe_runnable_file_where,
+        probe_source_file,
+    },
+    walk::SOURCE_EXTENSIONS,
+};
+use fallow_config::{PackageJson, ResolvedConfig, TsconfigOutputResolution};
+use fallow_graph::resolve::{OUTPUT_DIRS, output_entry_to_source_path_where};
+use fallow_io::canonical_cache::{canonicalize, canonicalize_dir};
+use fallow_types::cmp_paths;
+use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::plugins::config_parser::lexical_normalize;
+use crate::scripts::{IgnoredCommandEntries, WorkspacePackages};
+
+#[path = "entry_dedup.rs"]
+mod entry_dedup;
+#[path = "entry_output_dir.rs"]
+pub(super) mod entry_output_dir;
+#[path = "manual_entries.rs"]
+mod manual_entries;
+#[cfg(test)]
+#[path = "entry_points_output_tests.rs"]
+mod output_to_source_tests;
+#[path = "plugin_entries.rs"]
+mod plugin_entries;
+#[path = "runtime_scripts.rs"]
+mod runtime_scripts;
+#[cfg(test)]
+#[path = "entry_points_scope_tests.rs"]
+mod scope_tests;
+#[path = "script_package.rs"]
+mod script_package;
+#[cfg(test)]
+#[path = "entry_points_fallback_tests.rs"]
+mod source_index_fallback_tests;
+#[path = "wildcard_entries.rs"]
+mod wildcard_entries;
+
+pub(super) use entry_output_dir::{OutputDirEntry, resolve_entry_via_output_dir};
+use manual_entries::{push_manual_entry_matches, push_support_entry_matches};
+#[cfg(test)]
+use plugin_entries::discover_plugin_entry_point_sets;
+pub use plugin_entries::is_below_fixture_dir;
+pub use plugin_entries::{discover_plugin_entry_point_sets_timed, discover_plugin_entry_points};
+#[cfg(test)]
+use runtime_scripts::runtime_package_script_names;
+use runtime_scripts::runtime_package_script_names_with_seeds;
+pub use runtime_scripts::{RuntimeScriptSeeds, workspace_runtime_script_seeds};
+use script_package::{ScriptPackage, push_script_entries};
+use wildcard_entries::{WorkspaceFileView, expand_wildcard_entries, exports_package_dirs};
+
+const SKIPPED_ENTRY_WARNING_PREVIEW: usize = 5;
+
+fn format_skipped_entry_warning(skipped_entries: &FxHashMap<String, usize>) -> Option<String> {
+    if skipped_entries.is_empty() {
+        return None;
+    }
+
+    let mut entries = skipped_entries
+        .iter()
+        .map(|(path, count)| (path.as_str(), *count))
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let preview = entries
+        .iter()
+        .take(SKIPPED_ENTRY_WARNING_PREVIEW)
+        .map(|(path, count)| {
+            if *count > 1 {
+                format!("{path} ({count}x)")
+            } else {
+                (*path).to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let omitted = entries.len().saturating_sub(SKIPPED_ENTRY_WARNING_PREVIEW);
+    let tail = if omitted > 0 {
+        format!(" (and {omitted} more)")
+    } else {
+        String::new()
+    };
+    let total = entries.iter().map(|(_, count)| *count).sum::<usize>();
+    let noun = if total == 1 {
+        "package.json entry point"
+    } else {
+        "package.json entry points"
+    };
+
+    Some(format!(
+        "Skipped {total} {noun} outside project root or containing parent directory traversal: {}{tail}",
+        preview.join(", ")
+    ))
+}
+
+pub fn warn_skipped_entry_summary(skipped_entries: &FxHashMap<String, usize>) {
+    let Some(message) = format_skipped_entry_warning(skipped_entries) else {
+        return;
+    };
+    if should_warn_skipped_entry(&message) {
+        tracing::warn!(target: fallow_types::ANALYSIS_DIAGNOSTIC_LOG_TARGET, "{message}");
+    }
+}
+
+/// Process-wide dedupe for [`warn_skipped_entry_summary`]. Returns `true` when
+/// `message` was newly inserted (caller should emit). On a poisoned mutex
+/// returns `true` so over-warning beats swallowing.
+fn should_warn_skipped_entry(message: &str) -> bool {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<FxHashSet<String>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
+    warned
+        .lock()
+        .map_or(true, |mut set| set.insert(message.to_owned()))
+}
+
+/// Entry points grouped by reachability role.
+#[derive(Debug, Clone, Default)]
+pub struct CategorizedEntryPoints {
+    pub(crate) all: Vec<EntryPoint>,
+    pub(crate) runtime: Vec<EntryPoint>,
+    pub(crate) test: Vec<EntryPoint>,
+    pub(crate) support: Vec<EntryPoint>,
+    /// Production mode only: files that only a user `support` entry rule
+    /// matches. They are not entry points and take no part in the analysis,
+    /// like a test file in production mode. `dedup` drops each path that a
+    /// different entry source also seeds.
+    pub(crate) production_excluded: Vec<PathBuf>,
+    /// Files that only fixture and fixture-like rules seed. See `entry_dedup`.
+    pub(crate) fixture_seeds: entry_dedup::FixtureSeeds,
+}
+
+impl CategorizedEntryPoints {
+    fn push_runtime(&mut self, entry: EntryPoint) {
+        self.runtime.push(entry.clone());
+        self.all.push(entry);
+    }
+
+    fn push_test(&mut self, entry: EntryPoint) {
+        self.test.push(entry.clone());
+        self.all.push(entry);
+    }
+
+    fn push_support(&mut self, entry: EntryPoint) {
+        self.support.push(entry.clone());
+        self.all.push(entry);
+    }
+
+    /// Add the entry points of the root package. Returns the runtime entry
+    /// paths from a source other than `entry` and the skipped entry counts.
+    pub(crate) fn extend_root(
+        &mut self,
+        root: EntryPointDiscovery,
+    ) -> (FxHashSet<PathBuf>, FxHashMap<String, usize>) {
+        self.extend_runtime(root.entries);
+        self.extend_support(root.support_entries);
+        self.production_excluded.extend(root.production_excluded);
+        (root.non_manual_runtime_paths, root.skipped_entries)
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.all.extend(other.all);
+        self.runtime.extend(other.runtime);
+        self.test.extend(other.test);
+        self.support.extend(other.support);
+        self.production_excluded.extend(other.production_excluded);
+        self.fixture_seeds.extend(other.fixture_seeds);
+    }
+
+    /// Files that production mode leaves out of the analysis. See
+    /// [`Self::production_excluded`].
+    #[must_use]
+    pub fn production_excluded(&self) -> &[PathBuf] {
+        &self.production_excluded
+    }
+}
+
+fn dedup_entry_paths(entries: &mut Vec<EntryPoint>) {
+    entries.sort_by(|a, b| cmp_paths(&a.path, &b.path));
+    entries.dedup_by(|a, b| a.path == b.path);
+}
+
+#[derive(Debug, Default)]
+pub struct EntryPointDiscovery {
+    /// Runtime entry points declared by package metadata or inferred defaults.
+    pub entries: Vec<EntryPoint>,
+    /// Tooling entry points referenced only from non-runtime package scripts.
+    pub support_entries: Vec<EntryPoint>,
+    pub skipped_entries: FxHashMap<String, usize>,
+    /// Runtime entry paths from a source other than `entry`, before the dedup.
+    pub non_manual_runtime_paths: FxHashSet<PathBuf>,
+    /// Production mode only: files that a `supportEntry` glob matches. They
+    /// are not entry points; see [`CategorizedEntryPoints::production_excluded`].
+    pub production_excluded: Vec<PathBuf>,
+}
+
+impl EntryPointDiscovery {
+    fn into_all_entries(mut self) -> Vec<EntryPoint> {
+        self.entries.append(&mut self.support_entries);
+        dedup_entry_paths(&mut self.entries);
+        self.entries
+    }
+}
+
+/// Resolve a path relative to a base directory, with security check and extension fallback.
+///
+/// Returns `Some(EntryPoint)` if the path resolves to an existing file within `canonical_root`,
+/// trying source extensions as fallback when the exact path doesn't exist.
+/// Also handles exports map targets in output directories (e.g., `./dist/utils.js`)
+/// by trying to map back to the source file (e.g., `./src/utils.ts`).
+pub fn resolve_entry_path_with_tracking(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    skipped_entries: Option<&mut FxHashMap<String, usize>>,
+    discovered: Option<IsDiscovered<'_>>,
+) -> Option<EntryPoint> {
+    let output_map = LazyTsconfigOutputMap::new(base);
+    resolve_entry_path_with_output_map(
+        base,
+        entry,
+        canonical_root,
+        source,
+        skipped_entries,
+        EntryTargets {
+            output_map: &output_map,
+            discovered,
+            probe: EntryProbe::Package,
+        },
+    )
+}
+
+/// Return `true` when a path is part of the analyzed files. A `lib/` package
+/// entry whose file is on disk but not analyzed maps to `src/`.
+pub type IsDiscovered<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
+
+/// The discovered files that a package entry must belong to.
+///
+/// A `lib/` entry whose file is on disk but outside this set (because of
+/// `.gitignore` or `ignorePatterns`) maps to `src/`, the same as a missing
+/// `lib/` entry. The path set is built on first use, so a project without
+/// such an entry does not pay for it.
+pub struct DiscoveredPaths<'a> {
+    files: &'a [DiscoveredFile],
+    /// Indexes into `files`, sorted by path. The index holds no borrow, so
+    /// `DiscoveredPaths` stays covariant in `'a`.
+    by_path: std::sync::OnceLock<Vec<usize>>,
+}
+
+impl<'a> DiscoveredPaths<'a> {
+    /// Wrap the discovered files of a project.
+    #[must_use]
+    pub const fn new(files: &'a [DiscoveredFile]) -> Self {
+        Self {
+            files,
+            by_path: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Return `true` when `path` is a discovered file. The lookup matches
+    /// the graph entry lookup: the path as given, then its canonical form.
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        let by_path = self.by_path.get_or_init(|| {
+            let mut indexes: Vec<usize> = (0..self.files.len()).collect();
+            indexes.sort_unstable_by(|a, b| cmp_paths(&self.files[*a].path, &self.files[*b].path));
+            indexes
+        });
+        let has = |candidate: &Path| {
+            by_path
+                .binary_search_by(|index| cmp_paths(&self.files[*index].path, candidate))
+                .is_ok()
+        };
+        has(path) || canonicalize(path).is_ok_and(|canonical| has(&canonical))
+    }
+}
+
+/// What a package entry resolves against: the tsconfig output map of the
+/// package and, when known, the discovered files of the project.
+#[derive(Clone, Copy)]
+pub(super) struct EntryTargets<'a> {
+    pub(super) output_map: &'a LazyTsconfigOutputMap<'a>,
+    /// `None` keeps the disk check: a `lib/` file on disk stays the entry.
+    pub(super) discovered: Option<IsDiscovered<'a>>,
+    /// How a reference that is not build output maps to a file on disk.
+    pub(super) probe: EntryProbe,
+}
+
+/// How an entry reference maps to a file on disk, after the build output
+/// mapping (`dist/server.js` to `src/server.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryProbe {
+    /// A package entry (`main`, `bin`, `exports`): the exact file, the path
+    /// with any source extension, then the index file of a directory.
+    Package,
+    /// A module that a script runtime runs (`node scripts/build`): the exact
+    /// file, a JS or TS extension, then the index file of a directory.
+    ScriptModule,
+    /// A path that another program reads (`vitest run src/lib/`): the exact
+    /// file or a JS or TS extension. A directory is a filter and names no
+    /// entry (issue #5370).
+    ScriptPath,
+}
+
+impl EntryProbe {
+    /// Whether `entry` can map to another source file: from build output
+    /// (`dist/server.js` to `src/server.ts`) or, when it is missing, to the
+    /// source index of the package. A command argument with a non-script
+    /// extension never does: `bash index.sh` does not run `src/index.ts`.
+    fn may_map_to_source(self, entry: &str) -> bool {
+        self == Self::Package || !has_non_runnable_extension(Path::new(entry))
+    }
+}
+
+/// Whether `path` holds only normal names and `.`: no root, prefix or `..`.
+fn is_plain_relative(path: &Path) -> bool {
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+pub(super) fn resolve_entry_path_with_output_map(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    mut skipped_entries: Option<&mut FxHashMap<String, usize>>,
+    targets: EntryTargets<'_>,
+) -> Option<EntryPoint> {
+    if entry.contains('*') {
+        return None;
+    }
+
+    if entry_has_parent_dir(entry) {
+        record_or_warn_skipped_entry(
+            skipped_entries.as_deref_mut(),
+            entry,
+            "Skipping entry point containing parent directory traversal",
+        );
+        return None;
+    }
+
+    // A package directory that does not exist holds no entry.
+    if base.symlink_metadata().is_err() {
+        return None;
+    }
+    // An absolute entry, or one behind a link out of the project, is refused
+    // before any probe. The probe result would show whether a file outside
+    // the project exists.
+    //
+    // A plain relative entry walks only when no candidate resolved, to name
+    // the reason. Each probe goes through `is_probed_project_file` or
+    // `validated_entry_point`, and both refuse a candidate that resolves out
+    // of the scope, whether its target exists or not, so the walk before the
+    // probes would only repeat that check for each entry.
+    let entry_path = Path::new(entry);
+    let plain = is_plain_relative(entry_path);
+    if !plain && !fallow_config::may_probe_project_path(base, entry_path) {
+        record_or_warn_skipped_entry(
+            skipped_entries.as_deref_mut(),
+            entry,
+            "Skipping entry point outside project root",
+        );
+        return None;
+    }
+
+    let recorded_before = skipped_count(skipped_entries.as_deref(), entry);
+    let resolved = resolve_probed_entry(
+        base,
+        entry,
+        canonical_root,
+        source,
+        skipped_entries.as_deref_mut(),
+        targets,
+    );
+    if resolved.is_none()
+        && plain
+        && skipped_count(skipped_entries.as_deref(), entry) == recorded_before
+        && !fallow_config::may_probe_project_path(base, entry_path)
+    {
+        record_or_warn_skipped_entry(
+            skipped_entries,
+            entry,
+            "Skipping entry point outside project root",
+        );
+    }
+    resolved
+}
+
+fn skipped_count(skipped_entries: Option<&FxHashMap<String, usize>>, entry: &str) -> usize {
+    skipped_entries
+        .and_then(|skipped| skipped.get(entry).copied())
+        .unwrap_or(0)
+}
+
+fn resolve_probed_entry(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    mut skipped_entries: Option<&mut FxHashMap<String, usize>>,
+    targets: EntryTargets<'_>,
+) -> Option<EntryPoint> {
+    if let OutputDirEntry::ShortCircuit(result) = resolve_entry_via_output_dir(
+        base,
+        entry,
+        canonical_root,
+        source.clone(),
+        skipped_entries.as_deref_mut(),
+        targets,
+    ) {
+        return result;
+    }
+
+    resolve_entry_via_filesystem_probe(
+        base,
+        entry,
+        canonical_root,
+        source,
+        skipped_entries,
+        targets.probe,
+    )
+}
+
+/// Record a skipped entry in the dedup map, or warn when no map is tracking skips.
+fn record_or_warn_skipped_entry(
+    skipped_entries: Option<&mut FxHashMap<String, usize>>,
+    entry: &str,
+    warning: &str,
+) {
+    if let Some(skipped_entries) = skipped_entries {
+        *skipped_entries.entry(entry.to_owned()).or_default() += 1;
+    } else {
+        tracing::warn!(path = %entry, "{warning}");
+    }
+}
+
+/// Probe the filesystem for the entry: exact file, extension fallback, directory
+/// index, then a package-root source-index fallback.
+fn resolve_entry_via_filesystem_probe(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    mut skipped_entries: Option<&mut FxHashMap<String, usize>>,
+    probe: EntryProbe,
+) -> Option<EntryPoint> {
+    let resolved = base.join(entry);
+    let is_file = |path: &Path| project_read::is_probed_project_file(canonical_root, path);
+    let file = match probe {
+        EntryProbe::Package => probe_source_file(&resolved, is_file),
+        EntryProbe::ScriptModule | EntryProbe::ScriptPath => {
+            probe_runnable_file_where(&resolved, is_file)
+        }
+    };
+    if let Some(file) = file.or_else(|| {
+        (probe != EntryProbe::ScriptPath)
+            .then(|| probe_directory_index_where(&resolved, is_file))
+            .flatten()
+    }) {
+        return validated_entry_point(
+            &file,
+            canonical_root,
+            entry,
+            source,
+            skipped_entries.as_deref_mut(),
+        );
+    }
+
+    if is_package_root_index_entry(entry)
+        && probe.may_map_to_source(entry)
+        && let Some(source_path) = try_source_index_fallback(base, canonical_root)
+    {
+        tracing::info!(
+            entry = %entry,
+            fallback = %source_path.display(),
+            "package.json root index entry is missing; falling back to source index"
+        );
+        return validated_entry_point(&source_path, canonical_root, entry, source, skipped_entries);
+    }
+    None
+}
+
+pub(super) fn entry_has_parent_dir(entry: &str) -> bool {
+    Path::new(entry)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn is_package_root_index_entry(entry: &str) -> bool {
+    let mut components = Path::new(entry)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir));
+
+    let Some(Component::Normal(file_name)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+
+    file_name
+        .to_str()
+        .is_some_and(|name| name == "index" || name.starts_with("index."))
+}
+
+fn validated_entry_point(
+    candidate: &Path,
+    canonical_root: &Path,
+    entry: &str,
+    source: EntryPointSource,
+    mut skipped_entries: Option<&mut FxHashMap<String, usize>>,
+) -> Option<EntryPoint> {
+    let canonical_candidate = match canonicalize(candidate) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(
+                path = %candidate.display(),
+                %entry,
+                error = %err,
+                "Skipping entry point that could not be canonicalized"
+            );
+            return None;
+        }
+    };
+
+    if !canonical_candidate.starts_with(canonical_root) {
+        if let Some(skipped_entries) = skipped_entries.as_mut() {
+            *skipped_entries.entry(entry.to_owned()).or_default() += 1;
+        } else {
+            tracing::warn!(%entry, "Skipping entry point outside project root");
+        }
+        return None;
+    }
+
+    // `base.join("./index.js")` keeps the `./` segment. The graph and the
+    // reports match entry paths with discovered file paths, which have none.
+    Some(EntryPoint {
+        path: lexical_normalize(candidate),
+        source,
+    })
+}
+
+/// Resolve a file reference of a command in an infrastructure file
+/// (`Dockerfile`, `Procfile`, `fly.toml`) with the probe of the program that
+/// takes it.
+pub(super) fn resolve_script_entry_path(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    probe: EntryProbe,
+) -> Option<EntryPoint> {
+    resolve_entry_path_with_output_map(
+        base,
+        entry,
+        canonical_root,
+        source,
+        None,
+        EntryTargets {
+            output_map: &LazyTsconfigOutputMap::new(base),
+            discovered: None,
+            probe,
+        },
+    )
+}
+
+/// Resolve a package entry path with the disk check: a `lib/` file on disk
+/// stays the entry, also when the analysis does not include it.
+///
+/// Use [`resolve_entry_path_with_discovered`] when the analyzed files are
+/// known.
+#[cfg(test)]
+fn resolve_entry_path(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+) -> Option<EntryPoint> {
+    resolve_entry_path_with_tracking(base, entry, canonical_root, source, None, None)
+}
+
+/// Resolve a package entry path against analyzed files (`lib/` falls back to `src/`).
+#[cfg(test)]
+fn resolve_entry_path_with_discovered(
+    base: &Path,
+    entry: &str,
+    canonical_root: &Path,
+    source: EntryPointSource,
+    is_discovered: IsDiscovered<'_>,
+) -> Option<EntryPoint> {
+    resolve_entry_path_with_tracking(
+        base,
+        entry,
+        canonical_root,
+        source,
+        None,
+        Some(is_discovered),
+    )
+}
+/// Conventional source index file stems probed when a package.json entry lives
+/// in an ignored output directory. Ordered by preference.
+const SOURCE_INDEX_FALLBACK_STEMS: &[&str] = &["src/index", "src/main", "index", "main"];
+
+/// Return `true` when `entry` contains a known output directory component.
+///
+/// Matches any segment in `OUTPUT_DIRS`, e.g. `./dist/esm2022/index.js` →
+/// `true`, `src/main.ts` → `false`.
+fn is_entry_in_output_dir(entry: &str) -> bool {
+    Path::new(entry).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(s)
+                if s.to_str().is_some_and(|name| OUTPUT_DIRS.contains(&name))
+        )
+    })
+}
+
+/// Probe a package root for a conventional source index file.
+///
+/// Used when `package.json` points at compiled output but the canonical source
+/// entry is a standard TypeScript/JavaScript index file. Tries `src/index`,
+/// `src/main`, `index`, and `main` with each supported source extension, in
+/// that order. A candidate behind a link out of the read scope of
+/// `canonical_root` counts as missing.
+fn try_source_index_fallback(base: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    for stem in SOURCE_INDEX_FALLBACK_STEMS {
+        for ext in SOURCE_EXTENSIONS {
+            let candidate = base.join(format!("{stem}.{ext}"));
+            if project_read::is_probed_project_file(canonical_root, &candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Compute each file's path relative to `root` as a forward-slash-lossy string.
+pub(super) fn relative_paths_for(files: &[DiscoveredFile], root: &Path) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| {
+            fallow_types::strip_path_prefix(&f.path, root)
+                .unwrap_or(&f.path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// Push entries derived from a package.json's declared entry points and scripts.
+fn push_package_json_entries(
+    discovery: &mut EntryPointDiscovery,
+    config: &ResolvedConfig,
+    pkg: &PackageJson,
+    files: &[DiscoveredFile],
+    canonical_root: &Path,
+    workspaces: ScriptWorkspaces<'_>,
+) {
+    let root = &config.root;
+    let output_map = LazyTsconfigOutputMap::new(root);
+    for (field, path) in pkg.entry_points_by_field() {
+        if path.contains('*') {
+            expand_wildcard_entries(root, pkg, &path, field, files, &mut discovery.entries);
+        } else if let Some(ep) = resolve_entry_path_with_output_map(
+            root,
+            &path,
+            canonical_root,
+            EntryPointSource::from(field),
+            Some(&mut discovery.skipped_entries),
+            EntryTargets {
+                output_map: &output_map,
+                discovered: workspaces.discovered,
+                probe: EntryProbe::Package,
+            },
+        ) {
+            discovery.entries.push(ep);
+        }
+    }
+
+    let Some(scripts) = &pkg.run_commands() else {
+        return;
+    };
+    let package = ScriptPackage {
+        root,
+        canonical_root,
+        output_map: &output_map,
+        workspaces,
+    };
+    push_script_entries(
+        &package,
+        scripts,
+        IgnoredCommandEntries::new(&config.ignore_command_entries),
+        &mut PackageEntryBuckets {
+            runtime: &mut discovery.entries,
+            support: &mut discovery.support_entries,
+        },
+        &mut discovery.skipped_entries,
+    );
+}
+
+/// The workspace packages that a script command selects by name, by
+/// directory, or all of them (`yarn workspace web node scripts/a.ts`,
+/// `pnpm -r exec tsx scripts/a.ts`), and the project root that a file
+/// outside the calling package resolves against. Also the discovered files
+/// that the package entries of every package resolve against.
+#[derive(Clone, Copy)]
+pub struct ScriptWorkspaces<'a> {
+    /// The workspace packages of the project, the root package included.
+    pub packages: &'a std::sync::Arc<WorkspacePackages>,
+    /// The project root.
+    pub project_root: &'a Path,
+    /// The scripts of each package, by package directory, that a runtime
+    /// script of another package calls ([`workspace_runtime_script_seeds`]).
+    pub runtime_seeds: &'a RuntimeScriptSeeds,
+    /// Return `true` for a file of the analyzed file set. `None` keeps the
+    /// disk check for `lib/` entries.
+    ///
+    /// The predicate must cover the full analyzed file set of the project:
+    /// the same set that the graph later matches entries against. Workspace
+    /// scope and `--changed-since` filter findings after the analysis, so
+    /// they do not narrow this set.
+    pub discovered: Option<IsDiscovered<'a>>,
+}
+
+/// The workspace packages of a project for script analysis: the root
+/// package and every workspace package, with their directories relative to
+/// `project_root` and their scripts.
+pub fn collect_workspace_packages(
+    project_root: &Path,
+    root_pkg: Option<&PackageJson>,
+    workspace_pkgs: &[(fallow_config::WorkspaceInfo, PackageJson)],
+) -> std::sync::Arc<WorkspacePackages> {
+    let mut packages = WorkspacePackages::default();
+    if let Some(pkg) = root_pkg {
+        packages.add_root(
+            pkg.name.as_deref().unwrap_or_default(),
+            pkg.scripts.as_ref(),
+        );
+    }
+    for (ws, ws_pkg) in workspace_pkgs {
+        let dir = ws
+            .root
+            .strip_prefix(project_root)
+            .unwrap_or(&ws.root)
+            .to_string_lossy()
+            .replace('\\', "/");
+        packages.add(&ws.name, &dir, ws_pkg.scripts.as_ref());
+    }
+    std::sync::Arc::new(packages.with_project_root(project_root))
+}
+
+/// Discover the entry points of the root package: manual entries,
+/// package.json fields and scripts, nested packages when
+/// `include_nested_package_entries` is set, and the default fallback.
+pub fn discover_root_entry_points(
+    config: &ResolvedConfig,
+    files: &[DiscoveredFile],
+    root_pkg: Option<&PackageJson>,
+    include_nested_package_entries: bool,
+    workspaces: ScriptWorkspaces<'_>,
+) -> EntryPointDiscovery {
+    let _span = tracing::info_span!("discover_entry_points").entered();
+    let mut discovery = EntryPointDiscovery::default();
+
+    let relative_paths = relative_paths_for(files, &config.root);
+    push_manual_entry_matches(&mut discovery.entries, config, &relative_paths, files);
+    push_support_entry_matches(&mut discovery, config, root_pkg, &relative_paths, files);
+
+    let canonical_root = canonicalize_dir(&config.root).unwrap_or_else(|_| config.root.clone());
+    if let Some(pkg) = root_pkg {
+        push_package_json_entries(
+            &mut discovery,
+            config,
+            pkg,
+            files,
+            &canonical_root,
+            workspaces,
+        );
+    }
+
+    if include_nested_package_entries {
+        let exports_dirs = root_pkg.map_or_default(PackageJson::exports_subdirectories);
+        let mut nested_entries = PackageEntryBuckets {
+            runtime: &mut discovery.entries,
+            support: &mut discovery.support_entries,
+        };
+        discover_nested_package_entries(
+            &mut nested_entries,
+            &NestedPackageSearch {
+                canonical_root: &canonical_root,
+                files,
+                exports_subdirectories: &exports_dirs,
+                ignored: IgnoredCommandEntries::new(&config.ignore_command_entries),
+                workspaces,
+            },
+            &mut discovery.skipped_entries,
+        );
+    }
+
+    if discovery.entries.is_empty() {
+        discovery.entries = apply_default_fallback(files, &config.root, None);
+    }
+
+    discovery.non_manual_runtime_paths = super::non_manual_paths(&discovery.entries);
+    dedup_entry_paths(&mut discovery.entries);
+    dedup_entry_paths(&mut discovery.support_entries);
+
+    discovery
+}
+
+/// Discover the entry points of every package of a project: the root
+/// package and each workspace package in `workspaces`, without plugin
+/// entries. The script entries resolve package selections against the same
+/// workspace packages and runtime script seeds as the analysis, so this
+/// returns the package entries that the analysis finds.
+#[must_use]
+pub fn discover_entry_points(
+    config: &ResolvedConfig,
+    files: &[DiscoveredFile],
+    workspaces: &[fallow_config::WorkspaceInfo],
+) -> Vec<EntryPoint> {
+    use rayon::prelude::*;
+
+    let root_pkg = fallow_config::load_dir_package_json(&config.root);
+    let workspace_pkgs: Vec<(fallow_config::WorkspaceInfo, PackageJson)> = workspaces
+        .iter()
+        .filter_map(|ws| {
+            fallow_config::load_dir_package_json(&ws.root).map(|pkg| (ws.clone(), pkg))
+        })
+        .collect();
+    let packages = collect_workspace_packages(&config.root, root_pkg.as_ref(), &workspace_pkgs);
+    let runtime_seeds = workspace_runtime_script_seeds(&packages);
+    let discovered = DiscoveredPaths::new(files);
+    let is_discovered = |path: &Path| discovered.contains(path);
+    let script_workspaces = ScriptWorkspaces {
+        packages: &packages,
+        project_root: &config.root,
+        runtime_seeds: &runtime_seeds,
+        discovered: Some(&is_discovered),
+    };
+    let mut discovery = discover_root_entry_points(
+        config,
+        files,
+        root_pkg.as_ref(),
+        workspaces.is_empty(),
+        script_workspaces,
+    );
+    let pkg_by_root: FxHashMap<&Path, &PackageJson> = workspace_pkgs
+        .iter()
+        .map(|(ws, pkg)| (ws.root.as_path(), pkg))
+        .collect();
+    let package_files = PackageFiles::new(files);
+    let workspace_discovery: Vec<EntryPointDiscovery> = workspaces
+        .par_iter()
+        .map(|ws| {
+            discover_workspace_package_entry_points(
+                &ws.root,
+                files,
+                Some(&package_files),
+                pkg_by_root.get(ws.root.as_path()).copied(),
+                IgnoredCommandEntries::new(&config.ignore_command_entries),
+                script_workspaces,
+            )
+        })
+        .collect();
+    for workspace in workspace_discovery {
+        discovery.entries.extend(workspace.entries);
+        discovery.support_entries.extend(workspace.support_entries);
+        for (path, count) in workspace.skipped_entries {
+            *discovery.skipped_entries.entry(path).or_insert(0) += count;
+        }
+    }
+    warn_skipped_entry_summary(&discovery.skipped_entries);
+    discovery.into_all_entries()
+}
+
+/// Discover entry points from nested package.json files in subdirectories.
+///
+/// Scans two sources for sub-packages:
+/// 1. Common monorepo directory patterns (`packages/`, `apps/`, `libs/`, etc.)
+/// 2. Directories derived from the root package.json `exports` map keys
+///    (e.g., `"./compat": {...}` implies `compat/` may be a sub-package)
+///
+/// For each discovered sub-package with a `package.json`, the `main`, `module`,
+/// `source`, `exports`, and `bin` fields are treated as entry points.
+struct PackageEntryBuckets<'a> {
+    runtime: &'a mut Vec<EntryPoint>,
+    support: &'a mut Vec<EntryPoint>,
+}
+
+/// The inputs of the nested package search that every package shares.
+struct NestedPackageSearch<'a> {
+    canonical_root: &'a Path,
+    files: &'a [DiscoveredFile],
+    exports_subdirectories: &'a [String],
+    ignored: IgnoredCommandEntries<'a>,
+    workspaces: ScriptWorkspaces<'a>,
+}
+
+fn discover_nested_package_entries(
+    entries: &mut PackageEntryBuckets<'_>,
+    search: &NestedPackageSearch<'_>,
+    skipped_entries: &mut FxHashMap<String, usize>,
+) {
+    let root = search.workspaces.project_root;
+    let mut visited = rustc_hash::FxHashSet::default();
+
+    let search_dirs = [
+        "packages", "apps", "libs", "modules", "plugins", "services", "tools", "utils",
+    ];
+    for dir_name in &search_dirs {
+        let search_dir = root.join(dir_name);
+        if !search_dir.is_dir() {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&search_dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let pkg_dir = entry.path();
+            if visited.insert(pkg_dir.clone()) {
+                collect_nested_package_entries(&pkg_dir, entries, search, skipped_entries);
+            }
+        }
+    }
+
+    let dirs = exports_package_dirs(root, search.canonical_root, search.exports_subdirectories);
+    for pkg_dir in dirs {
+        if visited.insert(pkg_dir.clone()) {
+            collect_nested_package_entries(&pkg_dir, entries, search, skipped_entries);
+        }
+    }
+}
+
+/// Collect entry points from a single sub-package directory.
+fn collect_nested_package_entries(
+    pkg_dir: &Path,
+    entries: &mut PackageEntryBuckets<'_>,
+    search: &NestedPackageSearch<'_>,
+    skipped_entries: &mut FxHashMap<String, usize>,
+) {
+    let Some(pkg) = project_read::package_json(search.workspaces.project_root, pkg_dir) else {
+        return;
+    };
+    let output_map = LazyTsconfigOutputMap::new(pkg_dir);
+    for (field, path) in pkg.entry_points_by_field() {
+        if path.contains('*') {
+            expand_wildcard_entries(pkg_dir, &pkg, &path, field, search.files, entries.runtime);
+        } else if let Some(ep) = resolve_entry_path_with_output_map(
+            pkg_dir,
+            &path,
+            search.canonical_root,
+            EntryPointSource::from(field),
+            Some(&mut *skipped_entries),
+            EntryTargets {
+                output_map: &output_map,
+                discovered: search.workspaces.discovered,
+                probe: EntryProbe::Package,
+            },
+        ) {
+            entries.runtime.push(ep);
+        }
+    }
+    if let Some(scripts) = &pkg.run_commands() {
+        let package = ScriptPackage {
+            root: pkg_dir,
+            canonical_root: search.canonical_root,
+            output_map: &output_map,
+            workspaces: search.workspaces,
+        };
+        push_script_entries(&package, scripts, search.ignored, entries, skipped_entries);
+    }
+}
+
+/// Discover the entry points of a workspace package.
+#[must_use]
+pub fn discover_workspace_package_entry_points(
+    ws_root: &Path,
+    all_files: &[DiscoveredFile],
+    package_files: Option<&PackageFiles<'_>>,
+    pkg: Option<&PackageJson>,
+    ignored: IgnoredCommandEntries<'_>,
+    workspaces: ScriptWorkspaces<'_>,
+) -> EntryPointDiscovery {
+    let mut discovery = EntryPointDiscovery::default();
+    let mut ws_files = WorkspaceFileView::new(ws_root, all_files, package_files);
+    if let Some(pkg) = pkg {
+        let canonical_ws_root = canonicalize_dir(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        let output_map = LazyTsconfigOutputMap::new(ws_root);
+        for (field, path) in pkg.entry_points_by_field() {
+            if path.contains('*') {
+                ws_files.expand_wildcard(pkg, &path, field, &mut discovery.entries);
+            } else if let Some(ep) = resolve_entry_path_with_output_map(
+                ws_root,
+                &path,
+                &canonical_ws_root,
+                EntryPointSource::from(field),
+                Some(&mut discovery.skipped_entries),
+                EntryTargets {
+                    output_map: &output_map,
+                    discovered: workspaces.discovered,
+                    probe: EntryProbe::Package,
+                },
+            ) {
+                discovery.entries.push(ep);
+            }
+        }
+        if let Some(scripts) = &pkg.run_commands() {
+            let package = ScriptPackage {
+                root: ws_root,
+                canonical_root: &canonical_ws_root,
+                output_map: &output_map,
+                workspaces,
+            };
+            push_script_entries(
+                &package,
+                scripts,
+                ignored,
+                &mut PackageEntryBuckets {
+                    runtime: &mut discovery.entries,
+                    support: &mut discovery.support_entries,
+                },
+                &mut discovery.skipped_entries,
+            );
+        }
+    }
+    if discovery.entries.is_empty() {
+        discovery.entries = apply_default_fallback(ws_files.below_ws(), ws_root, Some(ws_root));
+    }
+
+    dedup_entry_paths(&mut discovery.entries);
+    dedup_entry_paths(&mut discovery.support_entries);
+    discovery
+}
+
+/// Discover entry points from `dynamicallyLoaded` config patterns.
+///
+/// Matches the configured glob patterns against the discovered file list and
+/// marks matching files as entry points so they are never flagged as unused.
+///
+/// # Panics
+///
+/// Panics if a `dynamicallyLoaded` glob pattern is invalid. Config loading
+/// validates these patterns first.
+#[expect(
+    clippy::expect_used,
+    reason = "dynamicallyLoaded glob patterns are validated before entry point discovery"
+)]
+#[must_use]
+pub fn discover_dynamically_loaded_entry_points(
+    config: &ResolvedConfig,
+    files: &[DiscoveredFile],
+) -> Vec<EntryPoint> {
+    if config.dynamically_loaded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in &config.dynamically_loaded {
+        builder.add(
+            fallow_config::compile_path_glob(pattern)
+                .expect("dynamicallyLoaded pattern was validated at config load time"),
+        );
+    }
+    let Ok(glob_set) = builder.build() else {
+        return Vec::new();
+    };
+    if glob_set.is_empty() {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    for file in files {
+        let rel = file
+            .path
+            .strip_prefix(&config.root)
+            .unwrap_or(&file.path)
+            .to_string_lossy();
+        if glob_set.is_match(rel.as_ref()) {
+            entries.push(EntryPoint {
+                path: file.path.clone(),
+                source: EntryPointSource::DynamicallyLoaded,
+            });
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripts::ScriptCatalog;
+
+    use fallow_config::{EntryPointRole, FallowConfig, OutputFormat};
+    use fallow_types::discover::FileId;
+    use proptest::prelude::*;
+
+    proptest! {}
+
+    #[test]
+    fn plugin_entry_point_sets_preserve_runtime_test_and_support_roles() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("src/runtime.ts"), "export const runtime = 1;").unwrap();
+        std::fs::write(root.join("src/setup.ts"), "export const setup = 1;").unwrap();
+        std::fs::write(root.join("tests/app.test.ts"), "export const test = 1;").unwrap();
+
+        let config = FallowConfig::default().resolve(
+            root.to_path_buf(),
+            OutputFormat::Human,
+            4,
+            true,
+            true,
+            None,
+        );
+
+        let files = vec![
+            DiscoveredFile {
+                id: FileId(0),
+                path: root.join("src/runtime.ts"),
+                size_bytes: 1,
+            },
+            DiscoveredFile {
+                id: FileId(1),
+                path: root.join("src/setup.ts"),
+                size_bytes: 1,
+            },
+            DiscoveredFile {
+                id: FileId(2),
+                path: root.join("tests/app.test.ts"),
+                size_bytes: 1,
+            },
+        ];
+
+        let mut plugin_result = crate::plugins::AggregatedPluginResult::default();
+        plugin_result.entry_patterns.push((
+            crate::plugins::PathRule::new("src/runtime.ts"),
+            "runtime-plugin".to_string(),
+        ));
+        plugin_result.entry_patterns.push((
+            crate::plugins::PathRule::new("tests/app.test.ts"),
+            "test-plugin".to_string(),
+        ));
+        plugin_result
+            .always_used
+            .push(("src/setup.ts".to_string(), "support-plugin".to_string()));
+        plugin_result
+            .entry_point_roles
+            .insert("runtime-plugin".to_string(), EntryPointRole::Runtime);
+        plugin_result
+            .entry_point_roles
+            .insert("test-plugin".to_string(), EntryPointRole::Test);
+        plugin_result
+            .entry_point_roles
+            .insert("support-plugin".to_string(), EntryPointRole::Support);
+
+        let entries = discover_plugin_entry_point_sets(&plugin_result, &config, &files);
+
+        assert_eq!(entries.runtime.len(), 1, "expected one runtime entry");
+        assert!(
+            entries.runtime[0].path.ends_with("src/runtime.ts"),
+            "runtime entry should stay runtime-only"
+        );
+        assert_eq!(entries.test.len(), 1, "expected one test entry");
+        assert!(
+            entries.test[0].path.ends_with("tests/app.test.ts"),
+            "test entry should stay test-only"
+        );
+        assert_eq!(
+            entries.all.len(),
+            3,
+            "support entries should stay in all entries"
+        );
+        assert!(
+            entries
+                .all
+                .iter()
+                .any(|entry| entry.path.ends_with("src/setup.ts")),
+            "support entries should remain in the overall entry-point set"
+        );
+        assert!(
+            !entries
+                .runtime
+                .iter()
+                .any(|entry| entry.path.ends_with("src/setup.ts")),
+            "support entries should not bleed into runtime reachability"
+        );
+        assert!(
+            !entries
+                .test
+                .iter()
+                .any(|entry| entry.path.ends_with("src/setup.ts")),
+            "support entries should not bleed into test reachability"
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_setup_file_preserves_windows_absolute_path_on_any_host() {
+        let root = Path::new("/workspace/project");
+        let setup_file = Path::new(r"C:\workspace\project\setup.ts");
+
+        assert_eq!(
+            plugin_entries::resolve_plugin_setup_file(root, setup_file),
+            setup_file.to_path_buf()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_plugin_setup_file_preserves_posix_rooted_path_on_windows() {
+        let root = Path::new(r"C:\workspace\project");
+        let setup_file = Path::new(r"/workspace/project/setup.ts");
+
+        assert_eq!(
+            plugin_entries::resolve_plugin_setup_file(root, setup_file),
+            setup_file.to_path_buf()
+        );
+    }
+
+    #[test]
+    fn plugin_entry_point_rules_respect_exclusions() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app/pages")).unwrap();
+        std::fs::write(
+            root.join("app/pages/index.tsx"),
+            "export default function Page() { return null; }",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("app/pages/-helper.ts"),
+            "export const helper = 1;",
+        )
+        .unwrap();
+
+        let config = FallowConfig::default().resolve(
+            root.to_path_buf(),
+            OutputFormat::Human,
+            4,
+            true,
+            true,
+            None,
+        );
+
+        let files = vec![
+            DiscoveredFile {
+                id: FileId(0),
+                path: root.join("app/pages/index.tsx"),
+                size_bytes: 1,
+            },
+            DiscoveredFile {
+                id: FileId(1),
+                path: root.join("app/pages/-helper.ts"),
+                size_bytes: 1,
+            },
+        ];
+
+        let mut plugin_result = crate::plugins::AggregatedPluginResult::default();
+        plugin_result.entry_patterns.push((
+            crate::plugins::PathRule::new("app/pages/**/*.{ts,tsx,js,jsx}")
+                .with_excluded_globs(["app/pages/**/-*", "app/pages/**/-*/**/*"]),
+            "tanstack-router".to_string(),
+        ));
+        plugin_result
+            .entry_point_roles
+            .insert("tanstack-router".to_string(), EntryPointRole::Runtime);
+
+        let entries = discover_plugin_entry_point_sets(&plugin_result, &config, &files);
+        let entry_paths: Vec<_> = entries
+            .all
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+
+        assert!(entry_paths.contains(&"app/pages/index.tsx".to_string()));
+        assert!(!entry_paths.contains(&"app/pages/-helper.ts".to_string()));
+    }
+
+    mod resolve_entry_path_tests {
+        use super::*;
+
+        fn resolve_main(root: &Path, entry: &str) -> Option<PathBuf> {
+            let canonical = dunce::canonicalize(root).unwrap();
+            resolve_entry_path(
+                &canonical,
+                entry,
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            )
+            .map(|entry_point| entry_point.path)
+        }
+
+        #[test]
+        fn hand_written_lib_entry_wins_over_unrelated_source_index() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let root = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("lib/index.js"), "module.exports = {};").unwrap();
+            std::fs::write(root.join("src/index.ts"), "export {};").unwrap();
+
+            assert_eq!(
+                resolve_main(&root, "./lib/index.js"),
+                Some(root.join("./lib/index.js"))
+            );
+        }
+
+        #[test]
+        fn hand_written_lib_entry_does_not_fall_back_to_source_index() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let root = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("lib/foo.js"), "module.exports = {};").unwrap();
+            std::fs::write(root.join("src/index.ts"), "export {};").unwrap();
+            std::fs::write(root.join("index.js"), "module.exports = {};").unwrap();
+
+            assert_eq!(
+                resolve_main(&root, "./lib/foo.js"),
+                Some(root.join("./lib/foo.js"))
+            );
+        }
+
+        #[test]
+        fn missing_lib_entry_without_same_stem_source_stays_unresolved() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let root = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/index.ts"), "export {};").unwrap();
+
+            assert_eq!(resolve_main(&root, "./lib/foo.js"), None);
+        }
+
+        #[test]
+        fn missing_lib_entry_maps_to_same_stem_source() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let root = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/index.ts"), "export {};").unwrap();
+
+            assert_eq!(
+                resolve_main(&root, "./lib/index.mjs"),
+                Some(root.join("src/index.ts"))
+            );
+        }
+
+        #[test]
+        fn resolves_existing_file() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("index.ts"), "export const a = 1;").unwrap();
+
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let result = resolve_entry_path(
+                dir.path(),
+                "src/index.ts",
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            );
+            assert!(result.is_some(), "should resolve an existing file");
+            assert!(result.unwrap().path.ends_with("src/index.ts"));
+        }
+
+        #[test]
+        fn resolves_with_extension_fallback() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let src = canonical.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("index.ts"), "export const a = 1;").unwrap();
+
+            let result = resolve_entry_path(
+                &canonical,
+                "src/index",
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            );
+            assert!(
+                result.is_some(),
+                "should resolve via extension fallback when exact path doesn't exist"
+            );
+            let ep = result.unwrap();
+            assert!(
+                ep.path.to_string_lossy().contains("index.ts"),
+                "should find index.ts via extension fallback"
+            );
+        }
+
+        #[test]
+        fn exact_file_wins_before_directory_index_fallback() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let scripts = canonical.join("scripts");
+            std::fs::create_dir_all(scripts.join("process-messages")).unwrap();
+            std::fs::write(
+                scripts.join("process-messages.js"),
+                "export const direct = true;",
+            )
+            .unwrap();
+            std::fs::write(
+                scripts.join("process-messages").join("index.js"),
+                "export const index = true;",
+            )
+            .unwrap();
+
+            let result = resolve_entry_path(
+                &canonical,
+                "scripts/process-messages.js",
+                &canonical,
+                EntryPointSource::package_json_script("build"),
+            )
+            .expect("exact file should resolve");
+
+            assert!(result.path.ends_with("scripts/process-messages.js"));
+        }
+
+        #[test]
+        fn extension_fallback_wins_before_directory_index_fallback() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let scripts = canonical.join("scripts");
+            std::fs::create_dir_all(scripts.join("process-messages")).unwrap();
+            std::fs::write(
+                scripts.join("process-messages.ts"),
+                "export const withExt = true;",
+            )
+            .unwrap();
+            std::fs::write(
+                scripts.join("process-messages").join("index.js"),
+                "export const index = true;",
+            )
+            .unwrap();
+
+            let result = resolve_entry_path(
+                &canonical,
+                "scripts/process-messages",
+                &canonical,
+                EntryPointSource::package_json_script("build"),
+            )
+            .expect("extension fallback should resolve");
+
+            assert!(result.path.ends_with("scripts/process-messages.ts"));
+        }
+
+        #[test]
+        fn resolves_directory_index_after_exact_and_extension_fallbacks() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let scripts = canonical.join("scripts/process-messages");
+            std::fs::create_dir_all(&scripts).unwrap();
+            std::fs::write(scripts.join("index.js"), "export const index = true;").unwrap();
+
+            let result = resolve_entry_path(
+                &canonical,
+                "scripts/process-messages",
+                &canonical,
+                EntryPointSource::package_json_script("build"),
+            )
+            .expect("directory index should resolve");
+
+            assert!(result.path.ends_with("scripts/process-messages/index.js"));
+        }
+
+        #[test]
+        fn script_probes_resolve_a_directory_only_for_a_module() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(canonical.join("scripts/gen")).unwrap();
+            std::fs::write(canonical.join("scripts/gen/index.js"), "").unwrap();
+            std::fs::write(canonical.join("scripts/deploy.ts"), "").unwrap();
+            let resolve = |entry: &str, probe: EntryProbe| {
+                resolve_script_entry_path(
+                    &canonical,
+                    entry,
+                    &canonical,
+                    EntryPointSource::InfrastructureConfig,
+                    probe,
+                )
+                .map(|ep| ep.path)
+            };
+
+            assert_eq!(
+                resolve("scripts/gen", EntryProbe::ScriptModule),
+                Some(canonical.join("scripts/gen/index.js"))
+            );
+            assert_eq!(resolve("scripts/gen", EntryProbe::ScriptPath), None);
+            for probe in [EntryProbe::ScriptModule, EntryProbe::ScriptPath] {
+                assert_eq!(resolve("scripts/deploy.sh", probe), None);
+            }
+        }
+
+        #[test]
+        fn a_non_script_extension_does_not_fall_back_to_the_source_index() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(canonical.join("src")).unwrap();
+            std::fs::write(canonical.join("src/index.ts"), "").unwrap();
+            let resolve = |entry: &str, probe: EntryProbe| {
+                resolve_script_entry_path(
+                    &canonical,
+                    entry,
+                    &canonical,
+                    EntryPointSource::InfrastructureConfig,
+                    probe,
+                )
+                .map(|ep| ep.path)
+            };
+
+            let source_index = Some(canonical.join("src/index.ts"));
+            assert_eq!(resolve("index.sh", EntryProbe::ScriptModule), None);
+            assert_eq!(resolve("dist/index.sh", EntryProbe::ScriptPath), None);
+            assert_eq!(resolve("index.js", EntryProbe::ScriptModule), source_index);
+            assert_eq!(resolve("index.sh", EntryProbe::Package), source_index);
+        }
+
+        #[test]
+        fn directory_index_fallback_ignores_wildcards_and_url_like_entries() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(canonical.join("scripts/process-messages")).unwrap();
+            std::fs::write(
+                canonical.join("scripts/process-messages/index.js"),
+                "export const index = true;",
+            )
+            .unwrap();
+
+            for entry in [
+                "scripts/*",
+                "https://example.com/scripts/process-messages",
+                "@scope/package/scripts/process-messages",
+            ] {
+                let result = resolve_entry_path(
+                    &canonical,
+                    entry,
+                    &canonical,
+                    EntryPointSource::package_json_script("build"),
+                );
+                assert!(result.is_none(), "{entry} should not resolve");
+            }
+        }
+
+        #[test]
+        fn returns_none_for_nonexistent_file() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let result = resolve_entry_path(
+                dir.path(),
+                "does/not/exist.ts",
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            );
+            assert!(result.is_none(), "should return None for nonexistent files");
+        }
+
+        #[test]
+        fn maps_dist_output_to_src() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("utils.ts"), "export const u = 1;").unwrap();
+
+            let dist = dir.path().join("dist");
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(dist.join("utils.js"), "// compiled").unwrap();
+
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let result = resolve_entry_path(
+                dir.path(),
+                "./dist/utils.js",
+                &canonical,
+                EntryPointSource::PackageJsonExports,
+            );
+            assert!(result.is_some(), "should resolve dist/ path to src/");
+            let ep = result.unwrap();
+            assert!(
+                ep.path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("src/utils.ts"),
+                "should map ./dist/utils.js to src/utils.ts"
+            );
+        }
+
+        #[test]
+        fn tracks_skipped_entries_without_logging_each_repeat() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let canonical = dunce::canonicalize(dir.path()).unwrap();
+            let mut skipped_entries = FxHashMap::default();
+
+            let result = resolve_entry_path_with_tracking(
+                dir.path(),
+                "../scripts/build.js",
+                &canonical,
+                EntryPointSource::package_json_script("build"),
+                Some(&mut skipped_entries),
+                None,
+            );
+
+            assert!(result.is_none(), "unsafe entry should be skipped");
+            assert_eq!(
+                skipped_entries.get("../scripts/build.js"),
+                Some(&1),
+                "warning tracker should count the skipped path"
+            );
+        }
+
+        #[test]
+        fn formats_skipped_entry_warning_with_counts() {
+            let mut skipped_entries = FxHashMap::default();
+            skipped_entries.insert("../../scripts/rm.mjs".to_owned(), 8);
+            skipped_entries.insert("../utils/bar.js".to_owned(), 2);
+
+            let warning =
+                format_skipped_entry_warning(&skipped_entries).expect("warning should be rendered");
+
+            assert_eq!(
+                warning,
+                "Skipped 10 package.json entry points outside project root or containing parent directory traversal: ../../scripts/rm.mjs (8x), ../utils/bar.js (2x)"
+            );
+        }
+
+        #[test]
+        fn skipped_entry_summary_dedupes_identical_messages() {
+            let message = format!(
+                "Skipped 1 package.json entry point outside project root: ../../pkg-{}/bin/x",
+                std::process::id()
+            );
+            assert!(
+                should_warn_skipped_entry(&message),
+                "first occurrence of a message emits"
+            );
+            assert!(
+                !should_warn_skipped_entry(&message),
+                "identical repeat is suppressed"
+            );
+        }
+
+        #[test]
+        fn rejects_parent_dir_escape_for_exact_file() {
+            let sandbox = tempfile::tempdir().expect("create sandbox");
+            let root = sandbox.path().join("project");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                sandbox.path().join("escape.ts"),
+                "export const escape = true;",
+            )
+            .unwrap();
+
+            let canonical = dunce::canonicalize(&root).unwrap();
+            let result = resolve_entry_path(
+                &root,
+                "../escape.ts",
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            );
+
+            assert!(
+                result.is_none(),
+                "should reject exact paths that escape the root"
+            );
+        }
+
+        #[test]
+        fn rejects_parent_dir_escape_via_extension_fallback() {
+            let sandbox = tempfile::tempdir().expect("create sandbox");
+            let root = sandbox.path().join("project");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                sandbox.path().join("escape.ts"),
+                "export const escape = true;",
+            )
+            .unwrap();
+
+            let canonical = dunce::canonicalize(&root).unwrap();
+            let result = resolve_entry_path(
+                &root,
+                "../escape",
+                &canonical,
+                EntryPointSource::PackageJsonMain,
+            );
+
+            assert!(
+                result.is_none(),
+                "should reject extension fallback paths that escape the root"
+            );
+        }
+    }
+
+    mod default_fallback_tests {
+        use super::*;
+
+        #[test]
+        fn finds_src_index_ts_as_fallback() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            let index_path = src.join("index.ts");
+            std::fs::write(&index_path, "export const a = 1;").unwrap();
+
+            let files = vec![DiscoveredFile {
+                id: FileId(0),
+                path: index_path.clone(),
+                size_bytes: 20,
+            }];
+
+            let entries = apply_default_fallback(&files, dir.path(), None);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, index_path);
+            assert!(matches!(entries[0].source, EntryPointSource::DefaultIndex));
+        }
+
+        #[test]
+        fn returns_empty_when_no_index_file() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let other_path = dir.path().join("src").join("utils.ts");
+
+            let files = vec![DiscoveredFile {
+                id: FileId(0),
+                path: other_path,
+                size_bytes: 10,
+            }];
+
+            let entries = apply_default_fallback(&files, dir.path(), None);
+            assert!(
+                entries.is_empty(),
+                "non-index files should not match default fallback"
+            );
+        }
+
+        #[test]
+        fn workspace_filter_restricts_scope() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let ws_a = dir.path().join("packages").join("a").join("src");
+            std::fs::create_dir_all(&ws_a).unwrap();
+            let ws_b = dir.path().join("packages").join("b").join("src");
+            std::fs::create_dir_all(&ws_b).unwrap();
+
+            let index_a = ws_a.join("index.ts");
+            let index_b = ws_b.join("index.ts");
+
+            let files = vec![
+                DiscoveredFile {
+                    id: FileId(0),
+                    path: index_a.clone(),
+                    size_bytes: 10,
+                },
+                DiscoveredFile {
+                    id: FileId(1),
+                    path: index_b,
+                    size_bytes: 10,
+                },
+            ];
+
+            let ws_root = dir.path().join("packages").join("a");
+            let entries = apply_default_fallback(&files, &ws_root, Some(&ws_root));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, index_a);
+        }
+    }
+
+    fn config_for(root: &Path) -> ResolvedConfig {
+        FallowConfig::default().resolve(
+            root.to_path_buf(),
+            OutputFormat::Human,
+            1,
+            true,
+            true,
+            None,
+        )
+    }
+
+    fn discovered(root: &Path, rel: &str, id: u32) -> DiscoveredFile {
+        DiscoveredFile {
+            id: FileId(id),
+            path: root.join(rel),
+            size_bytes: 1,
+        }
+    }
+
+    /// The root discovery of a project without workspace packages.
+    fn discover_entry_points_with_warnings(
+        config: &ResolvedConfig,
+        files: &[DiscoveredFile],
+    ) -> EntryPointDiscovery {
+        let root_pkg = fallow_config::load_dir_package_json(&config.root);
+        let packages = collect_workspace_packages(&config.root, root_pkg.as_ref(), &[]);
+        let runtime_seeds = workspace_runtime_script_seeds(&packages);
+        discover_root_entry_points(
+            config,
+            files,
+            root_pkg.as_ref(),
+            true,
+            ScriptWorkspaces {
+                packages: &packages,
+                project_root: &config.root,
+                runtime_seeds: &runtime_seeds,
+                discovered: None,
+            },
+        )
+    }
+
+    /// The discovery of one workspace package, without other packages.
+    fn discover_workspace_entry_points_with_warnings(
+        ws_root: &Path,
+        config: &ResolvedConfig,
+        files: &[DiscoveredFile],
+    ) -> EntryPointDiscovery {
+        let pkg = fallow_config::load_dir_package_json(ws_root);
+        let packages = std::sync::Arc::default();
+        discover_workspace_package_entry_points(
+            ws_root,
+            files,
+            None,
+            pkg.as_ref(),
+            IgnoredCommandEntries::new(&config.ignore_command_entries),
+            ScriptWorkspaces {
+                packages: &packages,
+                project_root: &config.root,
+                runtime_seeds: &RuntimeScriptSeeds::default(),
+                discovered: None,
+            },
+        )
+    }
+
+    fn workspace(root: &Path, dir: &str, name: &str) -> fallow_config::WorkspaceInfo {
+        fallow_config::WorkspaceInfo {
+            root: root.join(dir),
+            name: name.to_string(),
+            is_internal_dependency: false,
+        }
+    }
+
+    #[test]
+    fn root_entry_points_use_package_json_scripts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::write(root.join("scripts/build.ts"), "export const build = true;")
+            .expect("script file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"tsx scripts/build.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [discovered(root, "scripts/build.ts", 0)];
+
+        let entries = discover_entry_points(&config, &files, &[]);
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].path.ends_with("scripts/build.ts"));
+        assert!(matches!(
+            entries[0].source,
+            EntryPointSource::PackageJsonScript { .. }
+        ));
+    }
+
+    #[test]
+    fn build_script_is_support_while_default_index_stays_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("scripts/build.ts"), "export const build = true;")
+            .expect("script file");
+        std::fs::write(root.join("src/index.ts"), "export const app = true;").expect("index file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"tsx scripts/build.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [
+            discovered(root, "scripts/build.ts", 0),
+            discovered(root, "src/index.ts", 1),
+        ];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(discovery.entries[0].path.ends_with("src/index.ts"));
+        assert_eq!(discovery.support_entries.len(), 1);
+        assert!(
+            discovery.support_entries[0]
+                .path
+                .ends_with("scripts/build.ts")
+        );
+    }
+
+    #[test]
+    fn indirect_quoted_start_script_stays_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/server.ts"), "export const server = true;")
+            .expect("server file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"start":"npm run serve","serve":"node 'src/server.ts'"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [discovered(root, "src/server.ts", 0)];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(discovery.entries[0].path.ends_with("src/server.ts"));
+        assert!(discovery.support_entries.is_empty());
+    }
+
+    #[test]
+    fn indirect_start_script_includes_its_lifecycle_hooks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        for file in ["pre.ts", "server.ts", "post.ts"] {
+            std::fs::write(root.join("src").join(file), "export const value = true;")
+                .expect("runtime file");
+        }
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"start":"npm run serve","preserve":"node src/pre.ts","serve":"node src/server.ts","postserve":"node src/post.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [
+            discovered(root, "src/pre.ts", 0),
+            discovered(root, "src/server.ts", 1),
+            discovered(root, "src/post.ts", 2),
+        ];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert_eq!(discovery.entries.len(), 3);
+        assert!(discovery.support_entries.is_empty());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test input matches the serde-deserialized package.json scripts map"
+    )]
+    fn start_does_not_recursively_invent_hooks_for_lifecycle_hooks() {
+        let scripts = std::collections::HashMap::from([
+            ("preprestart".to_string(), "node src/tool.ts".to_string()),
+            ("prestart".to_string(), "node src/pre.ts".to_string()),
+            ("start".to_string(), "node src/server.ts".to_string()),
+            ("poststart".to_string(), "node src/post.ts".to_string()),
+            ("postpoststart".to_string(), "node src/tool.ts".to_string()),
+        ]);
+
+        let runtime =
+            runtime_package_script_names(&scripts, &ScriptCatalog::from_scripts(&scripts));
+
+        assert_eq!(
+            runtime,
+            FxHashSet::from_iter([
+                "prestart".to_string(),
+                "start".to_string(),
+                "poststart".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn bun_build_script_remains_support_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::write(root.join("scripts/build.ts"), "export const build = true;")
+            .expect("build file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"bun scripts/build.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [discovered(root, "scripts/build.ts", 0)];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert!(discovery.entries.is_empty());
+        assert_eq!(discovery.support_entries.len(), 1);
+    }
+
+    #[test]
+    fn start_script_config_remains_support_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("vite.config.ts"), "export default {};").expect("config file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"start":"vite --config vite.config.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [discovered(root, "vite.config.ts", 0)];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert!(discovery.entries.is_empty());
+        assert_eq!(discovery.support_entries.len(), 1);
+        assert!(
+            discovery.support_entries[0]
+                .path
+                .ends_with("vite.config.ts")
+        );
+    }
+
+    #[test]
+    fn manifest_entry_remains_runtime_when_build_script_references_same_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/index.ts"), "export const app = true;").expect("index file");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"main":"src/index.ts","scripts":{"build":"tsx src/index.ts"}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [discovered(root, "src/index.ts", 0)];
+
+        let discovery = discover_entry_points_with_warnings(&config, &files);
+
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(discovery.entries[0].path.ends_with("src/index.ts"));
+    }
+
+    #[test]
+    fn workspace_build_script_is_support_with_runtime_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let workspace = root.join("packages/app");
+        std::fs::create_dir_all(workspace.join("scripts")).expect("scripts dir");
+        std::fs::create_dir_all(workspace.join("src")).expect("src dir");
+        std::fs::write(
+            workspace.join("scripts/build.ts"),
+            "export const build = true;",
+        )
+        .expect("script file");
+        std::fs::write(workspace.join("src/index.ts"), "export const app = true;")
+            .expect("index file");
+        std::fs::write(
+            workspace.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"tsx scripts/build.ts"}}"#,
+        )
+        .expect("package file");
+        let files = [
+            discovered(root, "packages/app/scripts/build.ts", 0),
+            discovered(root, "packages/app/src/index.ts", 1),
+        ];
+
+        let discovery =
+            discover_workspace_entry_points_with_warnings(&workspace, &config_for(root), &files);
+
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(discovery.entries[0].path.ends_with("src/index.ts"));
+        assert_eq!(discovery.support_entries.len(), 1);
+        assert!(
+            discovery.support_entries[0]
+                .path
+                .ends_with("scripts/build.ts")
+        );
+    }
+
+    #[test]
+    fn workspace_script_selected_by_root_start_is_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let workspace = root.join("packages/api");
+        std::fs::create_dir_all(workspace.join("src")).expect("src dir");
+        std::fs::write(workspace.join("src/server.ts"), "export const app = true;")
+            .expect("server file");
+        let workspace_pkg: PackageJson = serde_json::from_str(
+            r#"{"name":"@scope/api","scripts":{"serve":"node src/server.ts"}}"#,
+        )
+        .expect("workspace package");
+        let files = [discovered(root, "packages/api/src/server.ts", 0)];
+        let runtime_seeds = RuntimeScriptSeeds::from_iter([(
+            "packages/api".to_string(),
+            FxHashSet::from_iter(["serve".to_string()]),
+        )]);
+
+        let packages = std::sync::Arc::default();
+        let discovery = discover_workspace_package_entry_points(
+            &workspace,
+            &files,
+            None,
+            Some(&workspace_pkg),
+            IgnoredCommandEntries::NONE,
+            ScriptWorkspaces {
+                packages: &packages,
+                project_root: root,
+                runtime_seeds: &runtime_seeds,
+                discovered: None,
+            },
+        );
+
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(discovery.entries[0].path.ends_with("src/server.ts"));
+        assert!(discovery.support_entries.is_empty());
+    }
+
+    #[test]
+    fn scripts_that_select_workspace_packages_add_entries_in_each_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for file in [
+            "packages/web/scripts/root-start.ts",
+            "packages/web/scripts/api-start.ts",
+            "packages/web/scripts/gen.ts",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, "export const run = true;").expect("script file");
+        }
+        let root_pkg: PackageJson = serde_json::from_str(
+            r#"{"scripts":{"start":"yarn workspace web node scripts/root-start.ts"}}"#,
+        )
+        .expect("root package");
+        let api_pkg: PackageJson = serde_json::from_str(
+            r#"{
+                "name": "api",
+                "scripts": {
+                    "start": "yarn workspace web node scripts/api-start.ts",
+                    "gen": "pnpm -r exec tsx scripts/gen.ts"
+                }
+            }"#,
+        )
+        .expect("api package");
+        let mut packages = crate::scripts::WorkspacePackages::default();
+        packages.add("web", "packages/web", None);
+        packages.add("api", "packages/api", api_pkg.scripts.as_ref());
+        let packages = std::sync::Arc::new(packages);
+        let runtime_seeds = RuntimeScriptSeeds::default();
+        let workspaces = ScriptWorkspaces {
+            packages: &packages,
+            project_root: root,
+            runtime_seeds: &runtime_seeds,
+            discovered: None,
+        };
+        let config = config_for(root);
+
+        let root_discovery =
+            discover_root_entry_points(&config, &[], Some(&root_pkg), false, workspaces);
+        assert!(
+            root_discovery
+                .entries
+                .iter()
+                .any(|entry| entry.path.ends_with("packages/web/scripts/root-start.ts")),
+            "a root start script that selects a package adds a runtime entry: {:?}",
+            root_discovery.entries
+        );
+
+        let api_discovery = discover_workspace_package_entry_points(
+            &root.join("packages/api"),
+            &[],
+            None,
+            Some(&api_pkg),
+            IgnoredCommandEntries::NONE,
+            workspaces,
+        );
+        assert!(
+            api_discovery
+                .entries
+                .iter()
+                .any(|entry| entry.path.ends_with("packages/web/scripts/api-start.ts")),
+            "a package start script that selects another package adds a runtime entry: {:?}",
+            api_discovery.entries
+        );
+        assert!(
+            api_discovery
+                .support_entries
+                .iter()
+                .any(|entry| entry.path.ends_with("packages/web/scripts/gen.ts")),
+            "`pnpm -r exec` adds the file of each package where it exists: {:?}",
+            api_discovery.support_entries
+        );
+        assert!(
+            api_discovery.skipped_entries.is_empty(),
+            "a file outside the calling package resolves from the project root: {:?}",
+            api_discovery.skipped_entries
+        );
+    }
+
+    #[test]
+    fn workspace_script_selection_does_not_promote_same_named_root_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/api")).expect("api directory");
+        for start in [
+            "pnpm --filter=@scope/api run serve",
+            "cd packages/api && npm run serve",
+        ] {
+            let root_pkg: PackageJson = serde_json::from_value(serde_json::json!({
+                "scripts": { "start": start, "serve": "node src/unrelated.ts" }
+            }))
+            .expect("root package");
+            let api_pkg: PackageJson = serde_json::from_str(
+                r#"{"name":"@scope/api","scripts":{"serve":"node src/server.ts"}}"#,
+            )
+            .expect("api package");
+            let workspace_pkgs = vec![(workspace(root, "packages/api", "@scope/api"), api_pkg)];
+            let scripts = root_pkg.scripts.as_ref().expect("root scripts");
+
+            let packages = collect_workspace_packages(root, Some(&root_pkg), &workspace_pkgs);
+            let catalog = ScriptCatalog::from_scripts(scripts)
+                .with_workspaces(std::sync::Arc::clone(&packages), "");
+            let runtime = runtime_package_script_names(scripts, &catalog);
+            let workspace_seeds = workspace_runtime_script_seeds(&packages);
+
+            assert_eq!(
+                runtime,
+                FxHashSet::from_iter(["start".to_string()]),
+                "{start}"
+            );
+            assert_eq!(
+                workspace_seeds,
+                RuntimeScriptSeeds::from_iter([(
+                    "packages/api".to_string(),
+                    FxHashSet::from_iter(["serve".to_string()])
+                )]),
+                "{start}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_runtime_script_seeds_follow_transitive_workspace_calls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let root_pkg: PackageJson =
+            serde_json::from_str(r#"{"scripts":{"start":"pnpm --filter @scope/api run serve"}}"#)
+                .expect("root package");
+        let api_pkg: PackageJson = serde_json::from_str(
+            r#"{"name":"@scope/api","scripts":{"serve":"npm --workspace ../worker run work"}}"#,
+        )
+        .expect("api package");
+        let worker_pkg: PackageJson = serde_json::from_str(
+            r#"{"name":"@scope/worker","scripts":{"prework":"node pre.ts","work":"node worker.ts"}}"#,
+        )
+        .expect("worker package");
+        let workspace_pkgs = vec![
+            (workspace(root, "packages/api", "@scope/api"), api_pkg),
+            (
+                workspace(root, "packages/worker", "@scope/worker"),
+                worker_pkg,
+            ),
+        ];
+
+        let packages = collect_workspace_packages(root, Some(&root_pkg), &workspace_pkgs);
+        let seeds = workspace_runtime_script_seeds(&packages);
+
+        assert_eq!(
+            seeds.get("packages/api"),
+            Some(&FxHashSet::from_iter(["serve".to_string()]))
+        );
+        assert_eq!(
+            seeds.get("packages/worker"),
+            Some(&FxHashSet::from_iter([
+                "prework".to_string(),
+                "work".to_string(),
+            ]))
+        );
+    }
+
+    #[test]
+    fn every_selection_form_seeds_the_runtime_scripts_of_the_selected_packages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let web_pkg: PackageJson = serde_json::from_str(
+            r#"{"name":"web","scripts":{"preserve":"node pre.ts","serve":"node web.ts"}}"#,
+        )
+        .expect("web package");
+        let api_pkg: PackageJson =
+            serde_json::from_str(r#"{"name":"api","scripts":{"serve":"node api.ts"}}"#)
+                .expect("api package");
+        let workspace_pkgs = vec![
+            (workspace(root, "packages/web", "web"), web_pkg),
+            (workspace(root, "packages/api", "api"), api_pkg),
+        ];
+        let web_serve = FxHashSet::from_iter(["preserve".to_string(), "serve".to_string()]);
+        let api_serve = FxHashSet::from_iter(["serve".to_string()]);
+        for (start, expected) in [
+            (
+                "pnpm -r run serve",
+                vec![("packages/api", &api_serve), ("packages/web", &web_serve)],
+            ),
+            (
+                "pnpm -C packages/web run serve",
+                vec![("packages/web", &web_serve)],
+            ),
+            (
+                "pnpm --dir=packages/web serve",
+                vec![("packages/web", &web_serve)],
+            ),
+            (
+                "npm --prefix packages/web run serve",
+                vec![("packages/web", &web_serve)],
+            ),
+            (
+                "yarn --cwd packages/web serve",
+                vec![("packages/web", &web_serve)],
+            ),
+            (
+                "yarn workspaces foreach -A run serve",
+                vec![("packages/api", &api_serve), ("packages/web", &web_serve)],
+            ),
+            (
+                "pnpm --filter './packages/*' --filter '!api' run serve",
+                vec![("packages/web", &web_serve)],
+            ),
+        ] {
+            let root_pkg: PackageJson =
+                serde_json::from_str(&format!(r#"{{"scripts":{{"start":"{start}"}}}}"#))
+                    .expect("root package");
+            let packages = collect_workspace_packages(root, Some(&root_pkg), &workspace_pkgs);
+            let seeds = workspace_runtime_script_seeds(&packages);
+            let expected: RuntimeScriptSeeds = expected
+                .into_iter()
+                .map(|(dir, names)| (dir.to_string(), names.clone()))
+                .collect();
+            assert_eq!(seeds, expected, "`{start}`");
+        }
+    }
+
+    #[test]
+    fn a_workspace_start_script_seeds_a_script_of_the_root_package() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let root_pkg: PackageJson =
+            serde_json::from_str(r#"{"name":"monorepo","scripts":{"serve":"node server.ts"}}"#)
+                .expect("root package");
+        let web_pkg: PackageJson =
+            serde_json::from_str(r#"{"name":"web","scripts":{"start":"pnpm -w run serve"}}"#)
+                .expect("web package");
+        let workspace_pkgs = vec![(workspace(root, "packages/web", "web"), web_pkg)];
+
+        let packages = collect_workspace_packages(root, Some(&root_pkg), &workspace_pkgs);
+        let seeds = workspace_runtime_script_seeds(&packages);
+
+        assert_eq!(
+            seeds,
+            RuntimeScriptSeeds::from_iter([(
+                String::new(),
+                FxHashSet::from_iter(["serve".to_string()])
+            )])
+        );
+    }
+
+    #[test]
+    fn root_entry_points_fall_back_to_default_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/index.ts"), "export const main = true;").expect("index file");
+        let config = config_for(root);
+        let files = [discovered(root, "src/index.ts", 0)];
+
+        let entries = discover_entry_points(&config, &files, &[]);
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].path.ends_with("src/index.ts"));
+        assert!(matches!(entries[0].source, EntryPointSource::DefaultIndex));
+    }
+
+    #[test]
+    fn workspace_entry_points_use_workspace_package_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let ws_root = root.join("packages/app");
+        std::fs::create_dir_all(ws_root.join("src")).expect("workspace src dir");
+        std::fs::write(ws_root.join("src/main.ts"), "export const main = true;")
+            .expect("workspace main");
+        std::fs::write(ws_root.join("package.json"), r#"{"main":"src/main.ts"}"#)
+            .expect("workspace package file");
+        let config = config_for(root);
+        let files = [discovered(root, "packages/app/src/main.ts", 0)];
+
+        let entries =
+            discover_entry_points(&config, &files, &[workspace(root, "packages/app", "app")]);
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].path.ends_with("packages/app/src/main.ts"));
+        assert!(matches!(
+            entries[0].source,
+            EntryPointSource::PackageJsonMain
+        ));
+    }
+
+    #[test]
+    fn workspace_entry_paths_have_no_current_dir_segment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let ws_root = root.join("packages/a");
+        std::fs::create_dir_all(&ws_root).expect("workspace dir");
+        std::fs::write(ws_root.join("index.js"), "exports.a = 1;").expect("index");
+        std::fs::write(ws_root.join("wrapper.mjs"), "export const a = 1;").expect("wrapper");
+        std::fs::write(
+            ws_root.join("package.json"),
+            r#"{"main":"./index.js","exports":{"import":"./wrapper.mjs","require":"./index.js"}}"#,
+        )
+        .expect("workspace package file");
+        let config = config_for(root);
+        let files = [
+            discovered(root, "packages/a/index.js", 0),
+            discovered(root, "packages/a/wrapper.mjs", 1),
+        ];
+
+        let entries = discover_entry_points(&config, &files, &[workspace(root, "packages/a", "a")]);
+
+        let mut paths: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .strip_prefix(root)
+                    .expect("entry inside root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["packages/a/index.js", "packages/a/wrapper.mjs"]);
+    }
+
+    #[test]
+    fn root_wildcard_export_skips_files_of_nested_packages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::create_dir_all(root.join("examples/demo/src")).expect("example dir");
+        std::fs::write(root.join("src/vanilla.ts"), "export const v = 1;").expect("source");
+        std::fs::write(
+            root.join("examples/demo/src/util.js"),
+            "export const u = 1;",
+        )
+        .expect("example file");
+        std::fs::write(
+            root.join("examples/demo/package.json"),
+            r#"{"name":"demo"}"#,
+        )
+        .expect("example package file");
+        std::fs::write(root.join("package.json"), r#"{"exports":{"./*":"./*.js"}}"#)
+            .expect("package file");
+        let config = config_for(root);
+        let files = [
+            discovered(root, "examples/demo/src/util.js", 0),
+            discovered(root, "src/vanilla.ts", 1),
+        ];
+
+        let entries = discover_entry_points(&config, &files, &[]);
+
+        let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        assert_eq!(paths, vec![root.join("src/vanilla.ts")]);
+    }
+
+    #[test]
+    fn root_wildcard_export_of_build_output_maps_to_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/middleware")).expect("src dir");
+        for file in [
+            "src/index.ts",
+            "src/middleware.ts",
+            "src/middleware/immer.ts",
+        ] {
+            std::fs::write(root.join(file), "export const value = 1;").expect("source file");
+        }
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"main":"./index.js","exports":{".":{"default":"./index.js"},"./*":{"import":"./esm/*.mjs","default":"./*.js"}}}"#,
+        )
+        .expect("package file");
+        let config = config_for(root);
+        let files = [
+            discovered(root, "src/index.ts", 0),
+            discovered(root, "src/middleware.ts", 1),
+            discovered(root, "src/middleware/immer.ts", 2),
+        ];
+
+        let entries = discover_entry_points(&config, &files, &[]);
+
+        let mut paths: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .strip_prefix(root)
+                    .expect("entry inside root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(
+            paths,
+            vec![
+                "src/index.ts",
+                "src/middleware.ts",
+                "src/middleware/immer.ts"
+            ]
+        );
+    }
+}

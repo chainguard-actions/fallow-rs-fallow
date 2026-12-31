@@ -1,0 +1,15 @@
+---
+source: crates/mutation/tests/instrument.rs
+expression: result.code
+---
+// @ts-nocheck
+function __fallow_m_a(id) { const m = globalThis.__fallowMutation; return m ? m.a(id) : false; } function __fallow_m_c(id) { const m = globalThis.__fallowMutation; if (m) m.c(id); }
+
+interface Opts { retries: number }
+export class Client {
+  constructor(private readonly opts: Opts) {}
+  async send(body: string): Promise<boolean> {
+    const ok = await this.post((typeof __fallow_m_a === "function" && __fallow_m_a("56f8f94c9f00a1d5") ? (body && '') : (typeof __fallow_m_c === "function" && __fallow_m_c("56f8f94c9f00a1d5"), (body ?? (typeof __fallow_m_a === "function" && __fallow_m_a("b7bd8e43d85c312f") ? ('fallow') : (typeof __fallow_m_c === "function" && __fallow_m_c("b7bd8e43d85c312f"), ('')))))));
+    return (typeof __fallow_m_a === "function" && __fallow_m_a("c233b9baf4bf46ad") ? (undefined) : (typeof __fallow_m_c === "function" && __fallow_m_c("c233b9baf4bf46ad"), (ok satisfies boolean)));
+  }
+}

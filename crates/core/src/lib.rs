@@ -1,0 +1,1999 @@
+//! fallow-core is the internal implementation crate behind the `fallow`
+//! analyzer. External embedders should consume the curated programmatic
+//! surface at `fallow_engine::programmatic` (e.g. `run_dead_code`,
+//! `run_boundary_violations`, `run_duplication`, `run_health`). The typed
+//! `run_*` functions are the primary embedder contract; serialize typed output
+//! with the matching `serialize_*_programmatic_json` helper only at a protocol
+//! boundary. See `docs/fallow-core-migration.md`
+//! for the function-by-function migration map. Items in this crate may change
+//! in any release, including patch releases. Publishing remains transitional
+//! while `fallow-engine` still depends on core internals.
+
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "tests use unwrap and expect to keep fixture setup concise"
+    )
+)]
+
+pub mod analyze;
+mod auto_import_layers;
+pub mod cache;
+mod config_search_roots;
+mod delta_resolve;
+pub mod discover;
+pub(crate) mod errors;
+mod external_style_usage;
+pub mod extract;
+mod graph_build;
+mod graph_cache_key;
+mod graph_cache_load;
+mod graph_cache_manifest;
+use graph_cache_load::try_load_analysis_graph_cache;
+use graph_cache_manifest::{GraphCacheManifestInput, build_graph_cache_manifest};
+mod nx_target_scripts;
+mod package_assets;
+mod package_credits;
+mod plugin_cache;
+mod script_sets;
+use script_sets::{WsScriptOut, analyze_script_set, merge_script_output};
+
+pub mod plugins;
+mod prelude_stages;
+mod production_scope;
+mod progress;
+use progress::new_analysis_progress;
+#[doc(hidden)]
+pub use progress::{ProgressReporter, set_progress_factory};
+mod resolution_inputs;
+pub mod results;
+mod script_entries;
+pub(crate) mod scripts;
+/// Keeps a workspace scan alive for the snapshot isolation test.
+#[doc(hidden)]
+pub use scripts::BinScanGuard;
+/// Public hook for the fuzz harness (fuzz/fuzz_targets/fuzz_scripts.rs) only;
+/// not a supported API. The module itself stays crate-private.
+#[doc(hidden)]
+pub use scripts::parse_script;
+mod command_credits;
+pub mod suppress;
+#[cfg(test)]
+mod test_config;
+pub mod test_side;
+pub mod trace_context;
+pub mod workflow_paths;
+pub use delta_resolve::{
+    OwnedDeadCodePreludeParts, build_dead_code_graph_without_cache,
+    can_reuse_production_resolutions, resolve_dead_code_delta_imports,
+    resolve_dead_code_imports_capturing_delta, resolve_dead_code_subset_imports,
+};
+pub use fallow_graph::cache as graph_cache;
+pub use fallow_graph::graph;
+pub use fallow_graph::project;
+pub use fallow_graph::resolve;
+pub use prelude_stages::{
+    prepare_dead_code_backend_prelude, prepare_dead_code_backend_prelude_beside,
+};
+
+use std::path::Path;
+use std::time::Instant;
+
+use errors::FallowError;
+use fallow_config::{EntryPointRole, PackageJson, ResolvedConfig};
+use fallow_types::cache_rejection::{CacheRejection, GraphCacheSkip};
+use fallow_types::trace::EntryPointSpans;
+use package_credits::{
+    credit_package_path_references, credit_tool_packages, credit_workspace_package_usage,
+};
+use rayon::prelude::*;
+use results::AnalysisResults;
+use rustc_hash::FxHashSet;
+
+type LoadedWorkspacePackage = (fallow_config::WorkspaceInfo, PackageJson);
+
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct AnalysisDiscovery {
+    files: Vec<discover::DiscoveredFile>,
+    workspaces: Vec<fallow_config::WorkspaceInfo>,
+    root_pkg: Option<PackageJson>,
+    config_candidates: Vec<std::path::PathBuf>,
+    source_diagnostics: Vec<fallow_config::WorkspaceDiagnostic>,
+    symlinks: fallow_types::discover::DiscoveredSymlinks,
+    discover_ms: f64,
+    workspaces_ms: f64,
+}
+
+impl AnalysisDiscovery {
+    /// Build a discovery prelude from an engine-owned discovery run.
+    #[must_use]
+    pub fn from_parts(
+        files: Vec<discover::DiscoveredFile>,
+        workspaces: Vec<fallow_config::WorkspaceInfo>,
+        root_pkg: Option<PackageJson>,
+        config_candidates: Vec<std::path::PathBuf>,
+        discover_ms: f64,
+        workspaces_ms: f64,
+    ) -> Self {
+        Self {
+            files,
+            workspaces,
+            root_pkg,
+            config_candidates,
+            source_diagnostics: Vec::new(),
+            symlinks: fallow_types::discover::DiscoveredSymlinks::Unknown,
+            discover_ms,
+            workspaces_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn with_symlinks(mut self, symlinks: fallow_types::discover::DiscoveredSymlinks) -> Self {
+        self.symlinks = symlinks;
+        self
+    }
+
+    /// Add the diagnostics of the source walk that found the files. The
+    /// registry of the run can hold those of another walk.
+    #[must_use]
+    pub fn with_source_diagnostics(
+        mut self,
+        diagnostics: Vec<fallow_config::WorkspaceDiagnostic>,
+    ) -> Self {
+        self.source_diagnostics = diagnostics;
+        self
+    }
+
+    /// Discovered source files, indexed by stable `FileId`.
+    #[must_use]
+    fn files(&self) -> &[discover::DiscoveredFile] {
+        &self.files
+    }
+    /// Discovered workspace packages.
+    #[must_use]
+    pub fn workspaces(&self) -> &[fallow_config::WorkspaceInfo] {
+        &self.workspaces
+    }
+    /// Consume this prelude and return its source file registry.
+    #[must_use]
+    pub fn into_files(self) -> Vec<discover::DiscoveredFile> {
+        self.files
+    }
+}
+
+/// Borrowed inputs for plugin detection and script analysis.
+struct PluginScriptInput<'a> {
+    config: &'a ResolvedConfig,
+    progress: &'a progress::AnalysisProgress,
+    files: &'a [discover::DiscoveredFile],
+    workspaces: &'a [fallow_config::WorkspaceInfo],
+    root_pkg: Option<&'a PackageJson>,
+    workspace_pkgs: &'a [LoadedWorkspacePackage],
+    config_candidates: &'a [std::path::PathBuf],
+}
+
+/// Run plugin detection and package.json/CI script analysis, returning the
+/// aggregated plugin result plus the two phase timings.
+fn run_plugins_and_scripts(
+    input: &PluginScriptInput<'_>,
+) -> Result<(plugins::AggregatedPluginResult, f64, f64), FallowError> {
+    prelude_stages::run_plugins_and_scripts_staged(input)
+}
+
+/// Timings captured by the dead-code backend prelude.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct DeadCodePreludeTimings {
+    pub discover_ms: f64,
+    pub workspaces_ms: f64,
+    pub plugins_ms: f64,
+    pub scripts_ms: f64,
+}
+
+/// Opaque backend prelude for engine-owned dead-code orchestration.
+///
+/// The engine owns the phase ordering. Core keeps the detector/backend state
+/// needed by those phases private.
+#[doc(hidden)]
+pub struct DeadCodeBackendPrelude<'a> {
+    config: &'a ResolvedConfig,
+    pipeline_start: Instant,
+    progress: progress::AnalysisProgress,
+    discovery: AnalysisDiscovery,
+    workspace_pkgs: Vec<LoadedWorkspacePackage>,
+    plugin_result: plugins::AggregatedPluginResult,
+    plugins_ms: f64,
+    scripts_ms: f64,
+    _canonical_dir_pass: fallow_io::canonical_cache::CanonicalDirPass,
+}
+
+impl DeadCodeBackendPrelude<'_> {
+    /// Resolved configuration bound to this pipeline prelude.
+    #[must_use]
+    pub const fn config(&self) -> &ResolvedConfig {
+        self.config
+    }
+
+    /// Discovered workspaces bound to this pipeline prelude.
+    #[must_use]
+    pub fn workspaces(&self) -> &[fallow_config::WorkspaceInfo] {
+        &self.discovery.workspaces
+    }
+
+    #[must_use]
+    pub fn timings(&self) -> DeadCodePreludeTimings {
+        DeadCodePreludeTimings {
+            discover_ms: self.discovery.discover_ms,
+            workspaces_ms: self.discovery.workspaces_ms,
+            plugins_ms: self.plugins_ms,
+            scripts_ms: self.scripts_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn elapsed_ms(&self) -> f64 {
+        self.pipeline_start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    #[must_use]
+    pub fn script_used_packages(&self) -> FxHashSet<String> {
+        self.plugin_result.script_used_packages.clone()
+    }
+
+    /// The plugin stage's result, after the workspace merge and the
+    /// auto-import gate, for listings that must agree with the analysis.
+    #[must_use]
+    pub const fn plugin_result(&self) -> &plugins::AggregatedPluginResult {
+        &self.plugin_result
+    }
+
+    pub fn finish(&self) {
+        self.progress.finish();
+    }
+}
+
+/// Entry-point discovery result for an engine-owned dead-code pipeline.
+#[doc(hidden)]
+pub struct DeadCodeEntryPoints {
+    inner: TimedEntryPoints,
+}
+
+impl DeadCodeEntryPoints {
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.inner.count
+    }
+
+    #[must_use]
+    pub fn elapsed_ms(&self) -> f64 {
+        self.inner.elapsed_ms
+    }
+
+    /// Sub-phase attribution for the discovery stage this result timed.
+    #[must_use]
+    pub fn spans(&self) -> EntryPointSpans {
+        self.inner.spans
+    }
+
+    /// Every entry point the analysis uses, deduplicated.
+    #[must_use]
+    pub fn all(&self) -> &[discover::EntryPoint] {
+        &self.inner.entry_points.all
+    }
+
+    /// Files excluded by production-mode support-only rules.
+    #[must_use]
+    pub fn production_excluded(&self) -> &[std::path::PathBuf] {
+        self.inner.entry_points.production_excluded()
+    }
+}
+
+/// Import-resolution result for an engine-owned dead-code pipeline.
+#[doc(hidden)]
+pub struct DeadCodeResolvedModules {
+    pub project: resolve::ResolvedProject,
+    pub elapsed_ms: f64,
+}
+
+/// Graph build or graph-cache result for an engine-owned dead-code pipeline.
+#[doc(hidden)]
+pub struct DeadCodeGraphRun {
+    pub graph: graph::ModuleGraph,
+    pub elapsed_ms: f64,
+    /// Why the persisted graph was not reused, when the run restored the
+    /// resolver payload from the graph cache and built the graph again.
+    pub graph_rejection: Option<CacheRejection>,
+    /// Why this run stored no graph cache, when it did not.
+    pub graph_skip: Option<GraphCacheSkip>,
+}
+
+/// Detector result for an engine-owned dead-code pipeline.
+#[doc(hidden)]
+pub struct DeadCodeDetectorRun {
+    pub results: AnalysisResults,
+    pub elapsed_ms: f64,
+}
+
+/// Discover entry points for an engine-owned dead-code pipeline. Only a plugin
+/// with [`plugins::MarkedFileRule`]s reads `modules`.
+#[must_use]
+pub fn discover_dead_code_entry_points(
+    prelude: &DeadCodeBackendPrelude<'_>,
+    modules: &[extract::ModuleInfo],
+) -> DeadCodeEntryPoints {
+    let shared = prelude.shared_input();
+    DeadCodeEntryPoints {
+        inner: discover_analysis_entry_points(&shared, modules),
+    }
+}
+
+/// Try loading the graph cache for an engine-owned dead-code pipeline.
+///
+/// # Errors
+///
+/// Returns the reason the persisted graph was refused, the same way the
+/// owned-core path does. The engine pipeline reports it in the perf table, so
+/// collapsing a refusal into a bare miss here would make the only feature that
+/// explains a slow warm run unreachable from every engine-backed command.
+/// `Err(None)` means there was nothing to refuse: the run disabled caching.
+pub fn try_load_dead_code_graph_cache(
+    prelude: &DeadCodeBackendPrelude<'_>,
+    entry_points: &DeadCodeEntryPoints,
+    modules: &[extract::ModuleInfo],
+) -> Result<(DeadCodeResolvedModules, DeadCodeGraphRun), Option<CacheRejection>> {
+    let shared = prelude.shared_input();
+    try_load_analysis_graph_cache(&shared, &entry_points.inner, modules).map(|hit| {
+        (
+            DeadCodeResolvedModules {
+                project: hit.project,
+                elapsed_ms: 0.0,
+            },
+            DeadCodeGraphRun {
+                graph: hit.graph,
+                elapsed_ms: hit.elapsed_ms,
+                graph_rejection: hit.graph_rejection,
+                graph_skip: hit.graph_skip,
+            },
+        )
+    })
+}
+
+/// Resolve imports for an engine-owned dead-code pipeline.
+#[must_use]
+pub fn resolve_dead_code_imports(
+    prelude: &DeadCodeBackendPrelude<'_>,
+    modules: &[extract::ModuleInfo],
+) -> DeadCodeResolvedModules {
+    let shared = prelude.shared_input();
+    let resolved = resolve_analysis_imports_timed(&shared, modules);
+    DeadCodeResolvedModules {
+        project: resolved.project,
+        elapsed_ms: resolved.elapsed_ms,
+    }
+}
+
+/// Build the module graph for an engine-owned dead-code pipeline.
+#[must_use]
+pub fn build_dead_code_graph(
+    prelude: &DeadCodeBackendPrelude<'_>,
+    project: &mut resolve::ResolvedProject,
+    entry_points: &DeadCodeEntryPoints,
+    modules: &[extract::ModuleInfo],
+) -> DeadCodeGraphRun {
+    let shared = prelude.shared_input();
+    let graph = build_analysis_graph_timed(&shared, project, &entry_points.inner, modules, true);
+    DeadCodeGraphRun {
+        graph: graph.graph,
+        elapsed_ms: graph.elapsed_ms,
+        graph_rejection: None,
+        graph_skip: graph.graph_skip,
+    }
+}
+
+pub use analyze::RawCustomPolicyFinding;
+
+/// Optional detector pass inputs bundled beside the core graph and modules.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeadCodeDetectorOptions<'a> {
+    /// Whether to collect export usage sites for editor/LSP consumers.
+    pub collect_usages: bool,
+    /// Raw policy findings emitted by code-config `customRules`.
+    pub custom_findings: &'a [RawCustomPolicyFinding],
+}
+
+/// Run the dead-code detectors for an engine-owned pipeline. Raw `customRules`
+/// findings in `options` get the severity, overrides and suppression of core.
+#[must_use]
+pub fn run_dead_code_detectors(
+    prelude: &DeadCodeBackendPrelude<'_>,
+    graph: &graph::ModuleGraph,
+    resolved: &[resolve::ResolvedModule],
+    modules: &[extract::ModuleInfo],
+    entry_points: &DeadCodeEntryPoints,
+    options: DeadCodeDetectorOptions<'_>,
+) -> DeadCodeDetectorRun {
+    let shared = prelude.shared_input();
+    let analysis = analyze_dead_code_timed(
+        &shared,
+        graph,
+        resolved,
+        modules,
+        &entry_points.inner,
+        options,
+    );
+    DeadCodeDetectorRun {
+        results: analysis.result,
+        elapsed_ms: analysis.elapsed_ms,
+    }
+}
+
+impl<'a> DeadCodeBackendPrelude<'a> {
+    fn shared_input(&'a self) -> AnalysisCoreSharedInput<'a> {
+        AnalysisCoreSharedInput {
+            config: self.config,
+            progress: &self.progress,
+            files: self.discovery.files(),
+            discovered_symlinks: &self.discovery.symlinks,
+            source_diagnostics: &self.discovery.source_diagnostics,
+            workspaces: &self.discovery.workspaces,
+            root_pkg: self.discovery.root_pkg.as_ref(),
+            workspace_pkgs: &self.workspace_pkgs,
+            plugin_result: &self.plugin_result,
+        }
+    }
+}
+
+struct AnalysisCoreSharedInput<'a> {
+    config: &'a ResolvedConfig,
+    progress: &'a progress::AnalysisProgress,
+    files: &'a [discover::DiscoveredFile],
+    discovered_symlinks: &'a fallow_types::discover::DiscoveredSymlinks,
+    source_diagnostics: &'a [fallow_config::WorkspaceDiagnostic],
+    workspaces: &'a [fallow_config::WorkspaceInfo],
+    root_pkg: Option<&'a PackageJson>,
+    workspace_pkgs: &'a [LoadedWorkspacePackage],
+    plugin_result: &'a plugins::AggregatedPluginResult,
+}
+
+struct TimedEntryPoints {
+    entry_points: discover::CategorizedEntryPoints,
+    summary: results::EntryPointSummary,
+    count: usize,
+    elapsed_ms: f64,
+    spans: EntryPointSpans,
+    contract_credits: analyze::contract_consumers::ContractConsumerCredits,
+    contract_consumer_only_files: FxHashSet<discover::FileId>,
+}
+
+struct TimedResolvedModules {
+    project: resolve::ResolvedProject,
+    elapsed_ms: f64,
+}
+
+struct TimedGraph {
+    graph: graph::ModuleGraph,
+    elapsed_ms: f64,
+    graph_skip: Option<GraphCacheSkip>,
+}
+
+struct GraphCacheHit {
+    graph: graph::ModuleGraph,
+    project: resolve::ResolvedProject,
+    elapsed_ms: f64,
+    /// Why the persisted graph was not reused, for a hit that reused only
+    /// the resolver payload and built the graph again. `None` for a hit that
+    /// reused the graph.
+    graph_rejection: Option<CacheRejection>,
+    /// Why a hit that built the graph again stored no graph cache.
+    graph_skip: Option<GraphCacheSkip>,
+}
+
+struct TimedAnalysis {
+    result: AnalysisResults,
+    elapsed_ms: f64,
+}
+
+fn discover_analysis_entry_points(
+    input: &AnalysisCoreSharedInput<'_>,
+    modules: &[extract::ModuleInfo],
+) -> TimedEntryPoints {
+    let t = Instant::now();
+    let (mut entry_points, spans) = discover_all_entry_points(input, modules);
+    let (contract_credits, contract_consumer_only_files) =
+        analyze::contract_consumers::seed_contract_consumer_entries(
+            input.config,
+            input.files,
+            modules,
+            &mut entry_points,
+        );
+    if !contract_credits.is_empty() {
+        entry_points = entry_points.dedup();
+    }
+    let elapsed_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let summary = discover::summarize_entry_points(&entry_points.all);
+    let count = entry_points.all.len();
+
+    TimedEntryPoints {
+        entry_points,
+        summary,
+        count,
+        elapsed_ms,
+        spans,
+        contract_credits,
+        contract_consumer_only_files,
+    }
+}
+
+fn resolve_analysis_imports_timed(
+    input: &AnalysisCoreSharedInput<'_>,
+    modules: &[extract::ModuleInfo],
+) -> TimedResolvedModules {
+    let t = Instant::now();
+    input.progress.set_stage("resolving imports...");
+    let project = resolve_analysis_imports(input, modules);
+    TimedResolvedModules {
+        project,
+        elapsed_ms: t.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn build_analysis_graph_timed(
+    input: &AnalysisCoreSharedInput<'_>,
+    project: &mut resolve::ResolvedProject,
+    entry_points: &TimedEntryPoints,
+    modules: &[extract::ModuleInfo],
+    store_cache: bool,
+) -> TimedGraph {
+    let t = Instant::now();
+    input.progress.set_stage("building module graph...");
+    let declaration_seeding = declaration_seeding(input, modules);
+    let excluded = production_scope::excluded_file_ids(
+        &entry_points.entry_points,
+        input.files,
+        &project.modules,
+    );
+    let (mut graph, graph_skip) = build_analysis_graph(&mut BuildAnalysisGraphInput {
+        config: input.config,
+        plugin_result: input.plugin_result,
+        project,
+        entry_points: &entry_points.entry_points,
+        files: input.files,
+        discovered_symlinks: input.discovered_symlinks,
+        modules,
+        workspaces: input.workspaces,
+        declaration_seeding: &declaration_seeding,
+        extra_consumer_checked: &entry_points.contract_consumer_only_files,
+        excluded: &excluded,
+        store_cache,
+    });
+    let bins = &input.plugin_result.dependency_binaries;
+    credit_tool_packages(&mut graph, modules, bins, input.workspaces, &excluded);
+    graph.set_no_discovered_symlinks(!input.discovered_symlinks.has_symlinks());
+    TimedGraph {
+        graph,
+        elapsed_ms: t.elapsed().as_secs_f64() * 1000.0,
+        graph_skip,
+    }
+}
+
+/// The declaration and ambient-script seeding overrides of this run. See
+/// [`discover::find_declaration_seeding`].
+fn declaration_seeding(
+    input: &AnalysisCoreSharedInput<'_>,
+    modules: &[extract::ModuleInfo],
+) -> graph::DeclarationSeeding {
+    discover::find_declaration_seeding(&input.config.root, input.files, modules)
+}
+
+fn analyze_dead_code_timed(
+    input: &AnalysisCoreSharedInput<'_>,
+    graph: &graph::ModuleGraph,
+    resolved: &[resolve::ResolvedModule],
+    modules: &[extract::ModuleInfo],
+    entry_points: &TimedEntryPoints,
+    options: DeadCodeDetectorOptions<'_>,
+) -> TimedAnalysis {
+    let t = Instant::now();
+    input.progress.set_stage("analyzing...");
+    let excluded =
+        production_scope::excluded_file_ids(&entry_points.entry_points, input.files, resolved);
+    let mut result = analyze::find_dead_code_full(
+        graph,
+        input.config,
+        resolved,
+        Some(input.plugin_result),
+        input.workspaces,
+        modules,
+        options.collect_usages,
+        &excluded,
+        input.source_diagnostics,
+        options.custom_findings,
+        Some(&entry_points.contract_credits),
+    );
+    production_scope::hide_findings(&mut result, input.files, &excluded);
+    result.entry_point_summary = Some(entry_points.summary.clone());
+    TimedAnalysis {
+        result,
+        elapsed_ms: t.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn resolve_analysis_imports(
+    input: &AnalysisCoreSharedInput<'_>,
+    modules: &[extract::ModuleInfo],
+) -> resolve::ResolvedProject {
+    delta_resolve::resolve_analysis_imports_shared(input, modules)
+}
+
+/// Record one `plugin-effect-not-modeled` diagnostic for each file that reads
+/// `#components` or `#imports` in a way the graph cannot narrow to names, such
+/// as a spread of a namespace import. The read credits every name of that
+/// module, so the run can miss unused convention files, and nothing else says
+/// so. Only a run with `autoImports` on drops the convention entry patterns, so
+/// only that run records it. See issue #2752.
+///
+/// The plugin stage replaces every plugin-stage diagnostic at the start of the
+/// run, so an append here cannot leave a stale entry. The input is the resolved
+/// project, which a warm graph cache restores, so a warm run records the same
+/// entries as a cold one.
+fn record_unreadable_auto_import_reads(
+    project: &resolve::ResolvedProject,
+    files: &[discover::DiscoveredFile],
+    plugin_result: &plugins::AggregatedPluginResult,
+    config: &ResolvedConfig,
+) {
+    if !config.auto_imports()
+        || plugin_result.auto_imports.is_empty()
+        || !plugin_result
+            .active_plugins
+            .iter()
+            .any(|name| name == "nuxt")
+    {
+        return;
+    }
+    let diagnostics: Vec<fallow_config::WorkspaceDiagnostic> =
+        resolve::unreadable_auto_import_reads(&project.modules)
+            .into_iter()
+            .filter_map(|read| {
+                let file = files.get(read.file_id.0 as usize)?;
+                let diagnostic = plugins::PluginConfigDiagnostic::not_modeled(
+                    &file.path,
+                    "nuxt",
+                    read.module,
+                    AUTO_IMPORT_KEY_NOT_MODELED,
+                );
+                Some(diagnostic.into_workspace_diagnostic(&config.root))
+            })
+            .collect();
+    fallow_config::append_workspace_diagnostics(config, diagnostics);
+}
+
+struct BuildAnalysisGraphInput<'a> {
+    config: &'a ResolvedConfig,
+    plugin_result: &'a plugins::AggregatedPluginResult,
+    project: &'a mut resolve::ResolvedProject,
+    entry_points: &'a discover::CategorizedEntryPoints,
+    files: &'a [discover::DiscoveredFile],
+    discovered_symlinks: &'a fallow_types::discover::DiscoveredSymlinks,
+    modules: &'a [extract::ModuleInfo],
+    workspaces: &'a [fallow_config::WorkspaceInfo],
+    declaration_seeding: &'a graph::DeclarationSeeding,
+    extra_consumer_checked: &'a FxHashSet<discover::FileId>,
+    /// See [`production_scope`]. The cached resolver payload keeps these
+    /// modules intact; the graph and the detectors see them inert.
+    excluded: &'a FxHashSet<discover::FileId>,
+    /// False disables persisting the graph cache even when caching is enabled.
+    store_cache: bool,
+}
+
+/// Build the analysis graph and persist it for the next identical run.
+///
+/// The warm hit path happens before import resolution in
+/// `try_load_analysis_graph_cache`. This miss path always builds fresh, runs
+/// both credit steps, and persists the graph plus resolver outputs for next
+/// time. The cache is gated on `config.no_cache` and is a strict performance
+/// optimization: a cache hit produces identical analysis results.
+///
+/// The second value names why a run with caching stored no graph cache.
+fn build_analysis_graph(
+    input: &mut BuildAnalysisGraphInput<'_>,
+) -> (graph::ModuleGraph, Option<GraphCacheSkip>) {
+    let caching_enabled = input.store_cache && !input.config.no_cache();
+    let current_manifest = caching_enabled.then(|| {
+        build_graph_cache_manifest(&GraphCacheManifestInput {
+            config: input.config,
+            plugin_result: input.plugin_result,
+            entry_points: input.entry_points,
+            files: input.files,
+            discovered_symlinks: input.discovered_symlinks,
+            workspaces: input.workspaces,
+            modules: input.modules,
+            declaration_seeding: input.declaration_seeding,
+            extra_consumer_checked: input.extra_consumer_checked,
+        })
+    });
+    let resolved_payload = current_manifest.as_ref().map(|(_, input_files)| {
+        graph_cache_manifest::payload(input.config, input.files, input_files, input.project)
+    });
+    production_scope::neutralize(&mut input.project.modules, input.excluded);
+    command_credits::synthesize_command_script_edges(
+        &mut input.project.modules,
+        input.modules,
+        input.config,
+        input.files,
+        input.workspaces,
+        input.excluded,
+    );
+
+    let mut graph = graph_build::build_module_graph(
+        input.project,
+        &graph_build::ModuleGraphBuildInput {
+            config: input.config,
+            entry_points: input.entry_points,
+            files: input.files,
+            workspaces: input.workspaces,
+            declaration_seeding: input.declaration_seeding,
+            extra_consumer_checked: input.extra_consumer_checked,
+        },
+    );
+    graph.set_support_entry_points(&input.entry_points.support);
+    credit_package_path_references(&mut graph, input.modules, input.excluded);
+    credit_workspace_package_usage(&mut graph, &input.project.modules, input.workspaces);
+
+    if let (Some((manifest, _)), Some(payload)) = (current_manifest, resolved_payload) {
+        return graph_cache_manifest::store(input.config, manifest, graph, payload);
+    }
+
+    (graph, None)
+}
+
+fn load_workspace_packages(
+    workspaces: &[fallow_config::WorkspaceInfo],
+) -> Vec<LoadedWorkspacePackage> {
+    workspaces
+        .par_iter()
+        .filter_map(|ws| {
+            fallow_config::load_dir_package_json(&ws.root).map(|pkg| (ws.clone(), pkg))
+        })
+        .collect()
+}
+
+/// Analyze package.json scripts from root and all workspace packages.
+///
+/// Populates the plugin result with script-used packages and config file
+/// entry patterns. Also scans CI config files for binary invocations.
+fn analyze_all_scripts(
+    config: &ResolvedConfig,
+    workspaces: &[fallow_config::WorkspaceInfo],
+    root_pkg: Option<&PackageJson>,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    config_candidates: &[std::path::PathBuf],
+    plugin_result: &mut plugins::AggregatedPluginResult,
+) {
+    let manifests: Vec<&PackageJson> = root_pkg
+        .into_iter()
+        .chain(workspace_pkgs.iter().map(|(_, ws_pkg)| ws_pkg))
+        .collect();
+    let all_dep_names = scripts::all_dependency_names(&manifests);
+    let all_dep_set: FxHashSet<String> = all_dep_names.iter().cloned().collect();
+    let workspace_packages =
+        discover::collect_workspace_packages(&config.root, root_pkg, workspace_pkgs);
+    let all_scripts = collect_all_scripts(root_pkg, workspace_pkgs, &workspace_packages);
+    let ws_entries: Vec<(&std::path::Path, &PackageJson)> = workspace_pkgs
+        .iter()
+        .map(|(ws, pkg)| (ws.root.as_path(), pkg))
+        .collect();
+    let bin_map = scripts::project_bin_map(&config.root, root_pkg, &ws_entries, &all_dep_set);
+    let registry = plugins::PluginRegistry::for_config(config);
+    let deps = ScriptDependencyContext {
+        bin_map: &bin_map,
+        all_dep_set: &all_dep_set,
+        workspace_packages: &workspace_packages,
+        registry: &registry,
+    };
+
+    analyze_root_scripts(config, root_pkg, &deps, plugin_result);
+    analyze_workspace_scripts(config, workspace_pkgs, &deps, plugin_result);
+    nx_target_scripts::analyze_nx_target_scripts(
+        config,
+        root_pkg,
+        workspace_pkgs,
+        config_candidates,
+        &deps,
+        plugin_result,
+    );
+    script_entries::analyze_ci_scripts(config, &bin_map, &all_dep_set, &all_scripts, plugin_result);
+    scripts::hooks::analyze_hook_scripts(
+        config,
+        workspaces,
+        &scripts::hooks::HookContext {
+            bin_map: &bin_map,
+            declared_packages: &all_dep_set,
+            scripts: &all_scripts,
+            ignored: scripts::IgnoredCommandEntries::new(&config.ignore_command_entries),
+        },
+        plugin_result,
+    );
+    scripts::credit_npm_aliases(&mut plugin_result.script_used_packages, &manifests, config);
+    plugin_result.dependency_binaries =
+        scripts::DependencyBinaries::new(config.root.clone(), bin_map, all_dep_set);
+    plugin_result.dev_dependency_names = manifests
+        .iter()
+        .flat_map(|pkg| pkg.dev_dependency_names())
+        .collect();
+
+    plugin_result
+        .entry_point_roles
+        .entry("scripts".to_string())
+        .or_insert(EntryPointRole::Support);
+    plugin_result
+        .entry_point_roles
+        .entry(script_entries::SCRIPT_TEST_ENTRY_SOURCE.to_string())
+        .or_insert(EntryPointRole::Test);
+}
+
+/// The binaries, dependencies, and workspace packages that script analysis
+/// resolves commands against.
+struct ScriptDependencyContext<'a> {
+    bin_map: &'a rustc_hash::FxHashMap<String, String>,
+    all_dep_set: &'a FxHashSet<String>,
+    workspace_packages: &'a std::sync::Arc<scripts::WorkspacePackages>,
+    registry: &'a plugins::PluginRegistry,
+}
+
+/// Gather the scripts declared by the root and workspace packages.
+fn collect_all_scripts(
+    root_pkg: Option<&PackageJson>,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    workspace_packages: &std::sync::Arc<scripts::WorkspacePackages>,
+) -> scripts::ScriptCatalog {
+    let mut catalog = scripts::ScriptCatalog::default();
+    if let Some(pkg) = root_pkg
+        && let Some(ref pkg_scripts) = pkg.scripts
+    {
+        catalog.merge_scripts(pkg_scripts);
+    }
+    for (_, ws_pkg) in workspace_pkgs {
+        if let Some(ref ws_scripts) = ws_pkg.scripts {
+            catalog.merge_workspace_scripts(ws_scripts);
+        }
+    }
+    catalog.with_workspaces(std::sync::Arc::clone(workspace_packages), "")
+}
+
+/// Analyze the root package.json scripts and fold the results into the plugin result.
+fn analyze_root_scripts(
+    config: &ResolvedConfig,
+    root_pkg: Option<&PackageJson>,
+    deps: &ScriptDependencyContext<'_>,
+    plugin_result: &mut plugins::AggregatedPluginResult,
+) {
+    let pkg_scripts = root_pkg
+        .and_then(|pkg| pkg.scripts.clone())
+        .unwrap_or_default();
+    let mut scripts_to_analyze = if config.production() {
+        scripts::filter_production_scripts(&pkg_scripts)
+    } else {
+        pkg_scripts.clone()
+    };
+    scripts_to_analyze.extend(scripts::config_task_scripts(
+        config,
+        &config.root,
+        "",
+        root_pkg,
+    ));
+    if scripts_to_analyze.is_empty() {
+        return;
+    }
+    let catalog =
+        scripts::ScriptCatalog::from_scripts_with_bodies(&pkg_scripts, &scripts_to_analyze)
+            .with_workspaces(std::sync::Arc::clone(deps.workspace_packages), "");
+    let mut script_analysis = scripts::analyze_scripts_with_dependency_context(
+        &scripts_to_analyze,
+        &config.root,
+        deps.bin_map,
+        deps.all_dep_set,
+        &catalog,
+        scripts::IgnoredCommandEntries::new(&config.ignore_command_entries),
+    );
+    plugin_result.script_used_packages = std::mem::take(&mut script_analysis.used_packages);
+    let resolve_input = plugins::registry::ScriptConfigResolveInput::for_package(
+        &script_analysis.binary_config_files,
+        &config.root,
+        "",
+        config,
+        deps.all_dep_set,
+    );
+    plugin_result.merge_into(deps.registry.resolve_script_config_files(&resolve_input));
+
+    for config_file in &script_analysis.config_files {
+        if let Some(path) = scripts::normalize_script_entry_pattern("", config_file) {
+            plugin_result
+                .discovered_always_used
+                .push((path, "scripts".to_string()));
+        }
+    }
+    script_entries::push_script_entry_patterns(
+        &mut plugin_result.entry_patterns,
+        &config.root,
+        "",
+        script_entries::ScriptEntryFiles::of(&script_analysis),
+        None,
+    );
+}
+
+/// Analyze each workspace package's scripts in parallel and merge the results.
+fn analyze_workspace_scripts(
+    config: &ResolvedConfig,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    deps: &ScriptDependencyContext<'_>,
+    plugin_result: &mut plugins::AggregatedPluginResult,
+) {
+    let ws_results: Vec<WsScriptOut> = workspace_pkgs
+        .par_iter()
+        .map(|(ws, ws_pkg)| analyze_one_workspace_scripts(config, ws, ws_pkg, deps))
+        .collect();
+    for output in ws_results {
+        merge_script_output(plugin_result, output);
+    }
+}
+
+/// Analyze a single workspace package's scripts, returning its used packages,
+/// always-used config files, entry patterns, and the plugin result of the
+/// config files that scripts pass to a plugin binary (all workspace-prefixed).
+fn analyze_one_workspace_scripts(
+    config: &ResolvedConfig,
+    ws: &fallow_config::WorkspaceInfo,
+    ws_pkg: &PackageJson,
+    deps: &ScriptDependencyContext<'_>,
+) -> WsScriptOut {
+    let ws_prefix = workspace_prefix(&config.root, &ws.root);
+    let ws_scripts = ws_pkg.scripts.clone().unwrap_or_default();
+    let mut scripts_to_analyze = if config.production() {
+        scripts::filter_production_scripts(&ws_scripts)
+    } else {
+        ws_scripts.clone()
+    };
+    scripts_to_analyze.extend(scripts::config_task_scripts(
+        config,
+        &ws.root,
+        &ws_prefix,
+        Some(ws_pkg),
+    ));
+    analyze_script_set(
+        config,
+        &ws.root,
+        &ws_prefix,
+        &ws_scripts,
+        &scripts_to_analyze,
+        deps,
+    )
+}
+
+/// Discover all entry points from static patterns, workspaces, plugins, and infrastructure.
+fn discover_all_entry_points(
+    input: &AnalysisCoreSharedInput<'_>,
+    modules: &[extract::ModuleInfo],
+) -> (discover::CategorizedEntryPoints, EntryPointSpans) {
+    let _listings = discover::project_read::ListingScope::enter();
+    let mut spans = EntryPointSpans::default();
+    let mut mark = Instant::now();
+    let mut entry_points = discover::CategorizedEntryPoints::default();
+    // Every script pass resolves a command that selects workspace packages
+    // (`yarn workspace web node scripts/a.ts`) against the same packages.
+    let workspace_packages = discover::collect_workspace_packages(
+        &input.config.root,
+        input.root_pkg,
+        input.workspace_pkgs,
+    );
+    let runtime_seeds = discover::workspace_runtime_script_seeds(&workspace_packages);
+    let discovered = discover::DiscoveredPaths::new(input.files);
+    let is_discovered = |path: &std::path::Path| discovered.contains(path);
+    let script_workspaces = discover::ScriptWorkspaces {
+        packages: &workspace_packages,
+        project_root: &input.config.root,
+        runtime_seeds: &runtime_seeds,
+        discovered: Some(&is_discovered),
+    };
+    let root_discovery = discover::discover_root_entry_points(
+        input.config,
+        input.files,
+        input.root_pkg,
+        input.workspaces.is_empty(),
+        script_workspaces,
+    );
+    spans.root_ms = split_ms(&mut mark);
+
+    let workspace_pkg_by_root: rustc_hash::FxHashMap<std::path::PathBuf, &PackageJson> = input
+        .workspace_pkgs
+        .iter()
+        .map(|(ws, pkg)| (ws.root.clone(), pkg))
+        .collect();
+    let package_files = discover::PackageFiles::new(input.files);
+    let workspace_discovery: Vec<discover::EntryPointDiscovery> = input
+        .workspaces
+        .par_iter()
+        .map(|ws| {
+            let pkg = workspace_pkg_by_root.get(&ws.root).copied();
+            discover::discover_workspace_package_entry_points(
+                &ws.root,
+                input.files,
+                Some(&package_files),
+                pkg,
+                scripts::IgnoredCommandEntries::new(&input.config.ignore_command_entries),
+                script_workspaces,
+            )
+        })
+        .collect();
+    let (other_sources, mut skipped_entries) = entry_points.extend_root(root_discovery);
+    let mut ws_entries = Vec::new();
+    let mut ws_support_entries = Vec::new();
+    for workspace in workspace_discovery {
+        ws_entries.extend(workspace.entries);
+        ws_support_entries.extend(workspace.support_entries);
+        for (path, count) in workspace.skipped_entries {
+            *skipped_entries.entry(path).or_insert(0) += count;
+        }
+    }
+    discover::warn_skipped_entry_summary(&skipped_entries);
+    entry_points.extend_runtime(ws_entries);
+    entry_points.extend_support(ws_support_entries);
+    spans.workspaces_ms = split_ms(&mut mark);
+
+    let plugin_entries = discover::discover_plugin_entry_point_sets_timed(
+        input.plugin_result,
+        input.config,
+        input.files,
+        input.workspaces,
+    );
+    spans.plugin_glob_build_ms = plugin_entries.build_ms;
+    spans.plugin_glob_match_ms = plugin_entries.match_ms;
+    entry_points.extend(plugin_entries.entries);
+    entry_points.extend_support(discover::discover_marked_entry_points(
+        input.plugin_result,
+        &input.config.root,
+        input.files,
+        modules,
+    ));
+    spans.plugins_ms = split_ms(&mut mark);
+
+    // Dockerfile, Procfile, and fly.toml script calls resolve against the CI command catalog.
+    let all_scripts =
+        collect_all_scripts(input.root_pkg, input.workspace_pkgs, &workspace_packages);
+    let infra_entries = discover::discover_infrastructure_entry_points(
+        &input.config.root,
+        discover::CommandRefContext {
+            ignored: scripts::IgnoredCommandEntries::new(&input.config.ignore_command_entries),
+            scripts: &all_scripts,
+        },
+    );
+    entry_points.extend_runtime(infra_entries);
+    spans.infrastructure_ms = split_ms(&mut mark);
+
+    if !input.config.dynamically_loaded.is_empty() {
+        let dynamic_entries =
+            discover::discover_dynamically_loaded_entry_points(input.config, input.files);
+        entry_points.extend_runtime(dynamic_entries);
+    }
+    spans.dynamic_ms = split_ms(&mut mark);
+    discover::record_entry_pattern_effect(input.config, input.files, &entry_points, other_sources);
+    entry_points.add_html_entries(input.config, input.workspaces, input.files);
+    discover::move_web_server_app_entries(&mut entry_points, input.config, input.plugin_result);
+    let deduped = entry_points.dedup();
+    spans.dedup_ms = split_ms(&mut mark);
+    (deduped, spans)
+}
+
+/// Elapsed milliseconds since `mark`, resetting `mark` to now.
+///
+/// Consecutive calls carve one stage into adjacent spans with no gap between
+/// them, so the spans sum to the stage they subdivide.
+fn split_ms(mark: &mut Instant) -> f64 {
+    let now = Instant::now();
+    let elapsed = now.duration_since(*mark).as_secs_f64() * 1000.0;
+    *mark = now;
+    elapsed
+}
+
+fn append_workspace_package_file_asset_patterns(
+    result: &mut plugins::AggregatedPluginResult,
+    config: &ResolvedConfig,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+) {
+    for (ws, ws_pkg) in workspace_pkgs {
+        let ws_prefix = workspace_prefix(&config.root, &ws.root);
+        package_assets::append_package_file_asset_patterns(result, &ws_prefix, ws_pkg);
+    }
+}
+
+/// Run plugins for root project and all workspace packages.
+fn run_plugins(
+    config: &ResolvedConfig,
+    files: &[discover::DiscoveredFile],
+    workspaces: &[fallow_config::WorkspaceInfo],
+    root_pkg: Option<&PackageJson>,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    config_candidates: &[std::path::PathBuf],
+) -> Result<plugins::AggregatedPluginResult, FallowError> {
+    let registry = plugins::PluginRegistry::for_config(config);
+    let unloaded =
+        plugins::tailwind_config_use::unloaded_configs(config, files, root_pkg, workspace_pkgs);
+    let mut file_paths = plugins::wrangler::plugin_file_paths(config, files, config_candidates);
+    file_paths.retain(|path| !unloaded.contains(path));
+    let candidate_index = (!config.production()).then(|| {
+        plugins::registry::ConfigCandidateIndex::for_project(
+            config,
+            &mut file_paths,
+            config_candidates,
+        )
+    });
+
+    let mut result = run_root_plugins(
+        &registry,
+        config,
+        root_pkg,
+        (&file_paths, workspaces),
+        candidate_index.as_ref(),
+    )?;
+
+    if !workspaces.is_empty() {
+        append_workspace_package_file_asset_patterns(&mut result, config, workspace_pkgs);
+        let ws_results = run_workspace_plugins(
+            &registry,
+            config,
+            &plugins::registry::RootPluginContext::new(root_pkg, &result.active_plugins),
+            workspace_pkgs,
+            &file_paths,
+            candidate_index.as_ref(),
+        );
+        registry
+            .merge_workspace_results(&mut result, ws_results, &config.root, workspaces)
+            .map_err(|errors| {
+                FallowError::config(plugins::registry::format_plugin_regex_errors(&errors))
+            })?;
+    }
+
+    auto_import_layers::share_auto_imports_across_layers(&mut result, config, workspaces);
+    gate_auto_import_entry_patterns(&mut result, config, workspaces);
+    record_plugin_config_diagnostics(&result, config);
+    result.unloaded_config_files = unloaded;
+
+    Ok(result)
+}
+
+/// Publish the plugin stage's advisories once after workspace merge and gating.
+fn record_plugin_config_diagnostics(
+    result: &plugins::AggregatedPluginResult,
+    config: &ResolvedConfig,
+) {
+    publish_cached_plugin_diagnostics(result, config);
+}
+
+/// Replay plugin config advisories through the single registry writer.
+pub(crate) fn publish_cached_plugin_diagnostics(
+    result: &plugins::AggregatedPluginResult,
+    config: &ResolvedConfig,
+) {
+    let diagnostics = result
+        .config_diagnostics
+        .iter()
+        .cloned()
+        .map(|diagnostic| diagnostic.into_workspace_diagnostic(&config.root))
+        .collect();
+    let _ = fallow_config::record_plugin_config_diagnostics(config, diagnostics);
+}
+
+type WorkspacePluginResult = Result<
+    (plugins::AggregatedPluginResult, String),
+    Vec<plugins::registry::PluginRegexValidationError>,
+>;
+
+/// Run plugins for the root project and apply its package-file asset patterns.
+fn run_root_plugins(
+    registry: &plugins::PluginRegistry,
+    config: &ResolvedConfig,
+    root_pkg: Option<&PackageJson>,
+    (file_paths, workspaces): (&[std::path::PathBuf], &[fallow_config::WorkspaceInfo]),
+    candidate_index: Option<&plugins::registry::ConfigCandidateIndex>,
+) -> Result<plugins::AggregatedPluginResult, FallowError> {
+    let root_config_search_roots =
+        config_search_roots::collect_config_search_roots(config, file_paths, workspaces);
+    let root_config_search_root_refs: Vec<&Path> = root_config_search_roots
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+
+    let mut result = if let Some(pkg) = root_pkg {
+        registry
+            .try_run_with_search_roots(
+                pkg,
+                &config.root,
+                file_paths,
+                &root_config_search_root_refs,
+                config.production(),
+                candidate_index,
+            )
+            .map_err(|errors| {
+                FallowError::config(plugins::registry::format_plugin_regex_errors(&errors))
+            })?
+    } else {
+        plugins::AggregatedPluginResult::default()
+    };
+    if let Some(pkg) = root_pkg {
+        package_assets::append_package_file_asset_patterns(&mut result, "", pkg);
+    }
+    Ok(result)
+}
+
+/// Run plugins for every workspace package in parallel, returning per-workspace
+/// results (or regex errors) for the caller to merge.
+fn run_workspace_plugins(
+    registry: &plugins::PluginRegistry,
+    config: &ResolvedConfig,
+    root: &plugins::registry::RootPluginContext<'_>,
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    file_paths: &[std::path::PathBuf],
+    candidate_index: Option<&plugins::registry::ConfigCandidateIndex>,
+) -> Vec<WorkspacePluginResult> {
+    let config_matchers = registry.config_matchers();
+    let workspace_relative_files = bucket_files_by_workspace(workspace_pkgs, file_paths);
+
+    workspace_pkgs
+        .par_iter()
+        .zip(workspace_relative_files.par_iter())
+        .filter_map(|((ws, ws_pkg), relative_files)| {
+            let ws_result =
+                match registry.try_run_workspace_fast(&plugins::registry::WorkspacePluginRunInput {
+                    pkg: ws_pkg,
+                    root: &ws.root,
+                    project_root: &config.root,
+                    root_dependencies: &root.dependencies,
+                    config_matchers: &config_matchers,
+                    relative_files,
+                    skip_config_plugins: &root.active_plugins,
+                    production_mode: config.production(),
+                    candidate_index,
+                }) {
+                    Ok(result) => result,
+                    Err(errors) => return Some(Err(errors)),
+                };
+            if ws_result.active_plugins.is_empty() {
+                return None;
+            }
+            Some(Ok((ws_result, workspace_prefix(&config.root, &ws.root))))
+        })
+        .collect::<Vec<_>>()
+}
+
+/// The project-relative prefix of a workspace root, empty for the project root
+/// itself. A root outside the project tree keeps its own path, which is also the
+/// prefix its patterns carry. It uses `/` separators, because plugin patterns
+/// and scopes built from it match `/`-separated project-relative paths.
+fn workspace_prefix(root: &Path, workspace_root: &Path) -> String {
+    workspace_root
+        .strip_prefix(root)
+        .unwrap_or(workspace_root)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// When `autoImports` is enabled, drop the modeled Nuxt convention entry
+/// patterns so genuinely-unreferenced convention files are reported as
+/// `unused-file`. Component and script fallbacks are classified separately
+/// because `components:` and `imports:` settings affect different convention
+/// surfaces. A surface whose settings are not modeled keeps its patterns; a
+/// config that statically proves the surface scans no more than the modeled
+/// defaults is treated like the default and loses them.
+///
+/// Each root is classified on its own: the project root plus every workspace
+/// root, and a pattern is judged by the config of the root whose prefix it
+/// carries. One custom `nuxt.config` in a monorepo does not keep the patterns
+/// of every other app. See issue #2737.
+///
+/// A surface that KEPT its patterns records one advisory per root and surface,
+/// because the user enabled `autoImports` and did not get the findings it
+/// promises on that surface, and nothing else said so. Only a surface whose
+/// patterns were actually retained is recorded: a root whose `nuxt.config` fallow
+/// models has nothing to report. See issue #2736.
+fn gate_auto_import_entry_patterns(
+    result: &mut plugins::AggregatedPluginResult,
+    config: &ResolvedConfig,
+    workspaces: &[fallow_config::WorkspaceInfo],
+) {
+    if !config.auto_imports() {
+        return;
+    }
+    if !result.active_plugins.iter().any(|name| name == "nuxt") {
+        return;
+    }
+    let root_settings = plugins::nuxt::auto_import_settings(&config.root);
+    let workspace_settings: Vec<_> = workspaces
+        .iter()
+        .map(|ws| {
+            (
+                workspace_prefix(&config.root, &ws.root),
+                plugins::nuxt::auto_import_settings(&ws.root),
+            )
+        })
+        .collect();
+    let mut retained: Vec<plugins::PluginConfigDiagnostic> = Vec::new();
+    result.entry_patterns.retain(|(rule, plugin)| {
+        if plugin != "nuxt" {
+            return true;
+        }
+        let setting =
+            settings_for_entry_pattern(&root_settings, &workspace_settings, &rule.pattern);
+        if plugins::nuxt::is_component_entry_pattern(&rule.pattern) {
+            if !setting.components.is_custom() {
+                return false;
+            }
+            record_retained_auto_import_surface(
+                &mut retained,
+                &setting.components_origin,
+                "components",
+            );
+            return true;
+        }
+        if plugins::nuxt::is_script_auto_import_entry_pattern(&rule.pattern) {
+            if !setting.scripts.is_custom() {
+                return false;
+            }
+            record_retained_auto_import_surface(&mut retained, &setting.scripts_origin, "imports");
+            return true;
+        }
+        true
+    });
+    result.config_diagnostics.extend(retained);
+}
+
+/// The reason token for a surface that kept its patterns: a config file with a
+/// property this reader cannot resolve statically needs the property fixed
+/// before any surface in it can be classified, so it is named separately from a
+/// surface whose own value is the thing fallow does not model.
+const AUTO_IMPORT_PROPERTY_UNREADABLE: &str = "config-property-unreadable";
+const AUTO_IMPORT_KEY_NOT_MODELED: &str = "key-effect-not-modeled";
+
+/// Record one advisory per `nuxt.config` and surface, however many patterns that
+/// surface kept.
+fn record_retained_auto_import_surface(
+    retained: &mut Vec<plugins::PluginConfigDiagnostic>,
+    origin: &plugins::nuxt::SurfaceOrigin,
+    key: &str,
+) {
+    let Some(config_path) = origin.config_path.as_deref() else {
+        return;
+    };
+    let reason = if origin.unreadable_property {
+        AUTO_IMPORT_PROPERTY_UNREADABLE
+    } else {
+        AUTO_IMPORT_KEY_NOT_MODELED
+    };
+    let diagnostic = plugins::PluginConfigDiagnostic::not_modeled(config_path, "nuxt", key, reason);
+    if !retained.contains(&diagnostic) {
+        retained.push(diagnostic);
+    }
+}
+
+/// Pick the settings of the root that owns an entry pattern: the workspace with
+/// the longest matching prefix, on a `{prefix}/` boundary so `packages/web` does
+/// not capture `packages/web-admin`. A pattern under no workspace prefix, such as
+/// the project root's own `app/components/**`, is the project root's own.
+fn settings_for_entry_pattern<'a>(
+    root: &'a plugins::nuxt::AutoImportSettings,
+    workspaces: &'a [(String, plugins::nuxt::AutoImportSettings)],
+    pattern: &str,
+) -> &'a plugins::nuxt::AutoImportSettings {
+    workspaces
+        .iter()
+        .filter(|(prefix, _)| {
+            !prefix.is_empty()
+                && pattern
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map_or(root, |(_, setting)| setting)
+}
+
+fn bucket_files_by_workspace(
+    workspace_pkgs: &[LoadedWorkspacePackage],
+    file_paths: &[std::path::PathBuf],
+) -> Vec<Vec<(std::path::PathBuf, String)>> {
+    let workspace_roots: Vec<_> = workspace_pkgs
+        .iter()
+        .map(|(workspace, _)| workspace.root.as_path())
+        .collect();
+    bucket_files_by_workspace_roots(&workspace_roots, file_paths)
+}
+
+fn bucket_files_by_workspace_roots(
+    workspace_roots: &[&Path],
+    file_paths: &[std::path::PathBuf],
+) -> Vec<Vec<(std::path::PathBuf, String)>> {
+    use rayon::prelude::*;
+
+    // A file may match nested or duplicate workspace roots. Keep the original
+    // first-declaration-wins contract by storing the first index for each root
+    // and selecting the lowest index among the file's matching ancestors.
+    let mut workspace_by_root: rustc_hash::FxHashMap<&Path, usize> =
+        rustc_hash::FxHashMap::default();
+    for (idx, root) in workspace_roots.iter().enumerate() {
+        workspace_by_root.entry(root).or_insert(idx);
+    }
+    let workspace_by_root: fallow_types::AncestorIndex<usize> =
+        workspace_by_root.into_iter().collect();
+
+    let assignments: Vec<Option<(usize, std::path::PathBuf, String)>> = file_paths
+        .par_iter()
+        .map(|file_path| {
+            let idx = workspace_by_root.containing(file_path).copied().min()?;
+            let relative = fallow_types::strip_path_prefix(file_path, workspace_roots[idx])?;
+            Some((
+                idx,
+                file_path.clone(),
+                relative.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+
+    let mut buckets = vec![Vec::new(); workspace_roots.len()];
+    for (idx, file_path, relative) in assignments.into_iter().flatten() {
+        buckets[idx].push((file_path, relative));
+    }
+
+    buckets
+}
+
+/// Benchmark hook for workspace file assignment. This is not a supported API.
+#[doc(hidden)]
+pub fn benchmark_bucket_files_by_workspace(
+    workspace_roots: &[std::path::PathBuf],
+    file_paths: &[std::path::PathBuf],
+) -> Vec<Vec<(std::path::PathBuf, String)>> {
+    let workspace_roots: Vec<_> = workspace_roots
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    bucket_files_by_workspace_roots(&workspace_roots, file_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bucket_files_by_workspace, bucket_files_by_workspace_roots,
+        gate_auto_import_entry_patterns, settings_for_entry_pattern, workspace_prefix,
+    };
+    use crate::graph_cache_key::{plugin_config_hash, resolver_options_hash};
+    use crate::test_config::default_config;
+    use fallow_config::ResolvedConfigFlags;
+    use std::path::{Path, PathBuf};
+
+    use fallow_config::{AutoImportKind, AutoImportRule};
+
+    fn plugin_result() -> crate::plugins::AggregatedPluginResult {
+        let mut result = crate::plugins::AggregatedPluginResult::default();
+        result.active_plugins.push("nuxt".to_string());
+        result
+            .path_aliases
+            .push(("@/".to_string(), "src/".to_string()));
+        result
+    }
+
+    fn auto_import_settings(
+        components: crate::plugins::nuxt::AutoImportSetting,
+    ) -> crate::plugins::nuxt::AutoImportSettings {
+        crate::plugins::nuxt::AutoImportSettings {
+            components,
+            scripts: crate::plugins::nuxt::AutoImportSetting::Default,
+            components_origin: crate::plugins::nuxt::SurfaceOrigin {
+                config_path: Some(std::path::PathBuf::from("nuxt.config.ts")),
+                unreadable_property: false,
+            },
+            scripts_origin: crate::plugins::nuxt::SurfaceOrigin::default(),
+        }
+    }
+
+    #[test]
+    fn entry_pattern_settings_prefer_the_longest_workspace_prefix() {
+        let root = auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Default);
+        let workspaces = vec![
+            (
+                "packages/web".to_string(),
+                auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Custom),
+            ),
+            (
+                "packages/web-admin".to_string(),
+                auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Disabled),
+            ),
+        ];
+
+        let admin = settings_for_entry_pattern(
+            &root,
+            &workspaces,
+            "packages/web-admin/components/**/*.{vue,ts,tsx,js,jsx}",
+        );
+        assert_eq!(
+            admin.components,
+            crate::plugins::nuxt::AutoImportSetting::Disabled,
+            "a sibling whose name starts with another workspace name is its own"
+        );
+
+        let web = settings_for_entry_pattern(
+            &root,
+            &workspaces,
+            "packages/web/components/**/*.{vue,ts,tsx,js,jsx}",
+        );
+        assert_eq!(
+            web.components,
+            crate::plugins::nuxt::AutoImportSetting::Custom
+        );
+    }
+
+    #[test]
+    fn entry_pattern_without_a_workspace_prefix_belongs_to_the_project_root() {
+        let root = auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Custom);
+        let workspaces = vec![(
+            "packages/web".to_string(),
+            auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Default),
+        )];
+
+        let setting = settings_for_entry_pattern(
+            &root,
+            &workspaces,
+            "app/components/**/*.{vue,ts,tsx,js,jsx}",
+        );
+        assert_eq!(
+            setting.components,
+            crate::plugins::nuxt::AutoImportSetting::Custom
+        );
+    }
+
+    /// Build a project root holding one `nuxt.config.ts` and a plugin result
+    /// carrying the two gated convention entry patterns.
+    fn nuxt_gate_fixture(
+        config_source: &str,
+    ) -> (tempfile::TempDir, crate::plugins::AggregatedPluginResult) {
+        let dir = tempfile::tempdir().expect("temp project");
+        std::fs::write(dir.path().join("nuxt.config.ts"), config_source).expect("nuxt config");
+        let mut result = crate::plugins::AggregatedPluginResult::default();
+        result.active_plugins.push("nuxt".to_string());
+        for pattern in [
+            "app/components/**/*.{vue,ts,tsx,js,jsx}",
+            "app/composables/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+        ] {
+            result.entry_patterns.push((
+                crate::plugins::PathRule::new(pattern.to_string()),
+                "nuxt".to_string(),
+            ));
+        }
+        (dir, result)
+    }
+
+    fn gate(root: &Path, result: &mut crate::plugins::AggregatedPluginResult) {
+        let config = fallow_config::FallowConfig {
+            auto_imports: true,
+            ..fallow_config::FallowConfig::default()
+        };
+        let resolved = config.resolve(
+            root.to_path_buf(),
+            fallow_config::OutputFormat::Json,
+            1,
+            false,
+            true,
+            None,
+        );
+        assert!(resolved.auto_imports(), "the gate only runs when opted in");
+        gate_auto_import_entry_patterns(result, &resolved, &[]);
+    }
+
+    /// A surface that kept its patterns records one advisory naming the config
+    /// file, the surface and why, because the user asked for the findings that
+    /// surface no longer produces (issue #2736).
+    #[test]
+    fn a_retained_auto_import_surface_records_one_advisory_per_surface() {
+        let (project, mut result) =
+            nuxt_gate_fixture("export default { components: { dirs: ['~/ui'] } };\n");
+        gate(project.path(), &mut result);
+
+        let recorded: Vec<(&str, &str, &str)> = result
+            .config_diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.plugin.as_str(),
+                    diagnostic.key.as_str(),
+                    diagnostic.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![("nuxt", "components", "key-effect-not-modeled")],
+            "only the surface that kept its patterns is reported: {:?}",
+            result.config_diagnostics
+        );
+        assert_eq!(
+            result.config_diagnostics[0].config_path,
+            project.path().join("nuxt.config.ts")
+        );
+        assert_eq!(
+            result.entry_patterns.len(),
+            1,
+            "the modeled surface still loses its patterns: {:?}",
+            result.entry_patterns
+        );
+    }
+
+    /// A top-level property this reader cannot resolve stands both surfaces
+    /// down, and the remedy is the property rather than either surface, so it
+    /// carries its own reason token.
+    #[test]
+    fn an_unreadable_top_level_property_reports_both_surfaces_with_its_own_reason() {
+        let (project, mut result) =
+            nuxt_gate_fixture("export default { ...baseConfig, modules: [] };\n");
+        gate(project.path(), &mut result);
+
+        let recorded: Vec<(&str, &str)> = result
+            .config_diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.key.as_str(), diagnostic.reason.as_str()))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                ("components", "config-property-unreadable"),
+                ("imports", "config-property-unreadable"),
+            ],
+            "{:?}",
+            result.config_diagnostics
+        );
+        assert_eq!(
+            result.entry_patterns.len(),
+            2,
+            "a spread keeps every gated pattern"
+        );
+    }
+
+    /// A config fallow models fully loses its patterns and reports nothing, so
+    /// the advisory fires only where a finding was actually suppressed.
+    #[test]
+    fn a_modeled_nuxt_config_records_no_advisory() {
+        let (project, mut result) = nuxt_gate_fixture("export default { modules: [] };\n");
+        gate(project.path(), &mut result);
+        assert!(
+            result.config_diagnostics.is_empty(),
+            "{:?}",
+            result.config_diagnostics
+        );
+        assert!(
+            result.entry_patterns.is_empty(),
+            "both modeled surfaces lose their patterns: {:?}",
+            result.entry_patterns
+        );
+    }
+
+    #[test]
+    fn a_workspace_outside_the_project_keeps_its_own_prefix() {
+        let project_root = Path::new("/repo");
+        let outside = Path::new("/elsewhere/app");
+        let prefix = workspace_prefix(project_root, outside);
+        assert_eq!(prefix, "/elsewhere/app");
+
+        let root = auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Default);
+        let workspaces = vec![(
+            prefix,
+            auto_import_settings(crate::plugins::nuxt::AutoImportSetting::Custom),
+        )];
+        let setting = settings_for_entry_pattern(
+            &root,
+            &workspaces,
+            "/elsewhere/app/components/**/*.{vue,ts,tsx,js,jsx}",
+        );
+        assert_eq!(
+            setting.components,
+            crate::plugins::nuxt::AutoImportSetting::Custom,
+            "an out-of-tree workspace is classified on its own config"
+        );
+    }
+
+    /// Root identity is checked by the manifest. The resolver options hash
+    /// describes configuration independently of where the project resides.
+    #[test]
+    fn graph_cache_resolver_hash_is_independent_of_the_project_root() {
+        let dir_a = tempfile::tempdir().expect("create temp dir a");
+        let dir_b = tempfile::tempdir().expect("create temp dir b");
+        let config_a = session_config(dir_a.path());
+        let config_b = session_config(dir_b.path());
+
+        let symlinks = fallow_types::discover::DiscoveredSymlinks::empty_known();
+
+        assert_eq!(
+            resolver_options_hash(&config_a, &[], &[], &symlinks).0,
+            resolver_options_hash(&config_b, &[], &[], &symlinks).0,
+            "root identity is handled separately from resolver options"
+        );
+    }
+
+    /// A changed file set invalidates a graph even when its root and resolver
+    /// options are unchanged.
+    #[test]
+    fn graph_cache_manifest_still_rejects_a_different_file_set() {
+        let dir_a = tempfile::tempdir().expect("create temp dir a");
+        let mode = crate::graph_cache::GraphCacheMode::new(0, 1, 2, 3);
+        let files_a = [crate::discover::DiscoveredFile {
+            id: crate::discover::FileId(0),
+            path: dir_a.path().join("src/a.ts"),
+            size_bytes: 1,
+        }];
+        let files_b = [crate::discover::DiscoveredFile {
+            id: crate::discover::FileId(0),
+            path: dir_a.path().join("src/b.ts"),
+            size_bytes: 1,
+        }];
+
+        let manifest_a = crate::graph_cache::GraphCacheManifest::from_discovered_files(
+            dir_a.path(),
+            &files_a,
+            mode,
+            |_| crate::graph_cache::GraphCacheFileHashes::content_only(7),
+        );
+        let manifest_b = crate::graph_cache::GraphCacheManifest::from_discovered_files(
+            dir_a.path(),
+            &files_b,
+            mode,
+            |_| crate::graph_cache::GraphCacheFileHashes::content_only(7),
+        );
+
+        assert_eq!(
+            manifest_a.classify_resolution_mismatch(&manifest_b),
+            Some(fallow_types::cache_rejection::CacheRejection::FileSetChanged)
+        );
+    }
+
+    #[test]
+    fn graph_cache_plugin_hash_includes_auto_imports() {
+        let mut without_auto_import = plugin_result();
+        let mut with_auto_import = plugin_result();
+        with_auto_import.auto_imports.push(AutoImportRule::new(
+            "useCounter".to_string(),
+            PathBuf::from("/project/composables/useCounter.ts"),
+            AutoImportKind::Named,
+        ));
+
+        assert_ne!(
+            plugin_config_hash(&without_auto_import, std::path::Path::new("")),
+            plugin_config_hash(&with_auto_import, std::path::Path::new("")),
+            "auto-import edge changes must invalidate the graph cache"
+        );
+
+        without_auto_import.auto_imports.push(AutoImportRule::new(
+            "useCounter".to_string(),
+            PathBuf::from("/project/composables/useCounter.ts"),
+            AutoImportKind::Default,
+        ));
+        assert_ne!(
+            plugin_config_hash(&without_auto_import, std::path::Path::new("")),
+            plugin_config_hash(&with_auto_import, std::path::Path::new("")),
+            "auto-import kind changes must invalidate the graph cache"
+        );
+
+        let mut scoped = with_auto_import.auto_imports.clone();
+        scoped[0].scope = vec![PathBuf::from("/project/packages/a")];
+        let mut with_scoped_auto_import = plugin_result();
+        with_scoped_auto_import.auto_imports = scoped;
+        assert_ne!(
+            plugin_config_hash(&with_scoped_auto_import, std::path::Path::new("")),
+            plugin_config_hash(&with_auto_import, std::path::Path::new("")),
+            "auto-import scope changes must invalidate the graph cache"
+        );
+    }
+
+    #[test]
+    fn graph_cache_plugin_hash_includes_framework_static_dir_mappings() {
+        let base = plugin_result();
+        let mut with_mount = plugin_result();
+        with_mount
+            .framework_static_dir_mappings
+            .push((PathBuf::from("/project/public"), "/".to_string()));
+        let mut tool_mount = plugin_result();
+        tool_mount
+            .static_dir_mappings
+            .push((PathBuf::from("/project/public"), "/".to_string()));
+        let root = std::path::Path::new("/project");
+        assert_ne!(
+            plugin_config_hash(&base, root),
+            plugin_config_hash(&with_mount, root),
+            "framework static mounts feed the resolver and must key the graph cache"
+        );
+        assert_ne!(
+            plugin_config_hash(&tool_mount, root),
+            plugin_config_hash(&with_mount, root),
+            "a framework mount and a tool mount resolve differently"
+        );
+    }
+
+    #[test]
+    fn graph_cache_plugin_hash_includes_jsx_import_sources() {
+        let rule = fallow_config::JsxImportSourceRule {
+            source: "./src/jsx".to_string(),
+            config_dir: PathBuf::from("/project"),
+            include: vec!["src/**/*.test.tsx".to_string()],
+            exclude: vec![],
+        };
+        let base = plugin_result();
+        let mut with_rule = plugin_result();
+        with_rule.jsx_import_sources.push(rule.clone());
+        assert_ne!(
+            plugin_config_hash(&base, std::path::Path::new("")),
+            plugin_config_hash(&with_rule, std::path::Path::new("")),
+            "JSX import source changes must invalidate the graph cache"
+        );
+
+        let mut other_source = plugin_result();
+        other_source
+            .jsx_import_sources
+            .push(fallow_config::JsxImportSourceRule {
+                source: "./src/jsx/dom".to_string(),
+                ..rule.clone()
+            });
+        assert_ne!(
+            plugin_config_hash(&with_rule, std::path::Path::new("")),
+            plugin_config_hash(&other_source, std::path::Path::new("")),
+            "a changed JSX import source must invalidate the graph cache"
+        );
+
+        let mut with_exclude = plugin_result();
+        with_exclude
+            .jsx_import_sources
+            .push(fallow_config::JsxImportSourceRule {
+                exclude: vec!["src/skip/**".to_string()],
+                ..rule
+            });
+        assert_ne!(
+            plugin_config_hash(&with_rule, std::path::Path::new("")),
+            plugin_config_hash(&with_exclude, std::path::Path::new("")),
+            "a changed JSX exclude must invalidate the graph cache"
+        );
+    }
+
+    #[test]
+    fn graph_cache_plugin_hash_includes_style_and_static_mappings() {
+        let base = plugin_result();
+        let mut with_scss = base.clone();
+        with_scss
+            .scss_include_paths
+            .push(PathBuf::from("/project/styles"));
+        assert_ne!(
+            plugin_config_hash(&base, std::path::Path::new("")),
+            plugin_config_hash(&with_scss, std::path::Path::new("")),
+            "SCSS include path changes must invalidate the graph cache"
+        );
+
+        let mut with_static_dir = base.clone();
+        with_static_dir
+            .static_dir_mappings
+            .push((PathBuf::from("/project/public"), "/".to_string()));
+        assert_ne!(
+            plugin_config_hash(&base, std::path::Path::new("")),
+            plugin_config_hash(&with_static_dir, std::path::Path::new("")),
+            "static directory mapping changes must invalidate the graph cache"
+        );
+    }
+
+    fn session_config(root: &Path) -> fallow_config::ResolvedConfig {
+        let mut config = default_config(root);
+        config.runtime = config.runtime.with(ResolvedConfigFlags::NO_CACHE);
+        config.runtime = config.runtime.with(ResolvedConfigFlags::QUIET);
+        config
+    }
+
+    #[test]
+    fn bucket_files_by_workspace_uses_workspace_relative_paths() {
+        let root = PathBuf::from("/repo");
+        let ui = fallow_config::WorkspaceInfo {
+            root: root.join("apps/ui"),
+            name: "ui".to_string(),
+            is_internal_dependency: false,
+        };
+        let api = fallow_config::WorkspaceInfo {
+            root: root.join("apps/api"),
+            name: "api".to_string(),
+            is_internal_dependency: false,
+        };
+        let workspace_pkgs = vec![
+            (
+                ui,
+                fallow_config::PackageJson {
+                    name: Some("ui".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                api,
+                fallow_config::PackageJson {
+                    name: Some("api".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let files = vec![
+            root.join("apps/ui/vite.config.ts"),
+            root.join("apps/ui/src/main.ts"),
+            root.join("apps/api/src/server.ts"),
+            root.join("tools/build.ts"),
+        ];
+
+        let buckets = bucket_files_by_workspace(&workspace_pkgs, &files);
+
+        assert_eq!(
+            buckets[0],
+            vec![
+                (
+                    root.join("apps/ui/vite.config.ts"),
+                    "vite.config.ts".to_string()
+                ),
+                (root.join("apps/ui/src/main.ts"), "src/main.ts".to_string()),
+            ]
+        );
+        assert_eq!(
+            buckets[1],
+            vec![(
+                root.join("apps/api/src/server.ts"),
+                "src/server.ts".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn workspace_bucketing_preserves_first_declared_match_and_file_order() {
+        let root = PathBuf::from("/repo");
+        let parent = root.join("apps");
+        let child = parent.join("web");
+        let nested_first = child.join("src/first.ts");
+        let nested_second = child.join("src/second.ts");
+        let unmatched = root.join("tools/build.ts");
+        let files = vec![nested_first.clone(), unmatched, nested_second.clone()];
+
+        // The relative path preserves the input path's original separators, which
+        // are mixed on Windows when the fixture is built via multiple `join` calls
+        // (`web\src/first.ts`). Normalize separators before comparing so the
+        // assertion checks bucketing + ordering, not host path formatting.
+        let normalize = |bucket: &[(PathBuf, String)]| -> Vec<(PathBuf, String)> {
+            bucket
+                .iter()
+                .map(|(path, rel)| (path.clone(), rel.replace('\\', "/")))
+                .collect()
+        };
+
+        let parent_first = bucket_files_by_workspace_roots(&[&parent, &child, &child], &files);
+        assert_eq!(
+            normalize(&parent_first[0]),
+            vec![
+                (nested_first.clone(), "web/src/first.ts".to_string()),
+                (nested_second.clone(), "web/src/second.ts".to_string()),
+            ]
+        );
+        assert!(parent_first[1].is_empty());
+        assert!(parent_first[2].is_empty());
+
+        let child_first = bucket_files_by_workspace_roots(&[&child, &parent], &files);
+        assert_eq!(
+            normalize(&child_first[0]),
+            vec![
+                (nested_first, "src/first.ts".to_string()),
+                (nested_second, "src/second.ts".to_string()),
+            ]
+        );
+        assert!(child_first[1].is_empty());
+    }
+
+    #[test]
+    fn workspace_prefix_uses_forward_slashes() {
+        let prefix = super::workspace_prefix(Path::new("/r"), Path::new("/r/packages\\web"));
+        assert_eq!(prefix, "packages/web");
+    }
+}

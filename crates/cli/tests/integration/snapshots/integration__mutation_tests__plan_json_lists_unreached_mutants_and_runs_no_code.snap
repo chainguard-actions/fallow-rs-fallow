@@ -1,0 +1,203 @@
+---
+source: crates/cli/tests/integration/mutation_tests.rs
+expression: "serde_json::to_string_pretty(&value).unwrap()"
+---
+{
+  "kind": "mutation-plan",
+  "protocol_version": 1,
+  "schema_version": 1,
+  "version": "[version]",
+  "elapsed_ms": 0,
+  "scope": {
+    "kind": "all"
+  },
+  "counts": {
+    "total": 6,
+    "planned": 0,
+    "pending": 0,
+    "sampled_out": 0,
+    "no_coverage": 6,
+    "pruned_dead_code": 0,
+    "pruned_generated": 0,
+    "pruned_side_effect_sink": 0,
+    "pruned_framework_config": 0
+  },
+  "mutants": [
+    {
+      "mutant_id": "5318940897b9bf27",
+      "file": "src/math.ts",
+      "line": 2,
+      "column": 10,
+      "span": [
+        61,
+        66
+      ],
+      "operator": "return-value",
+      "function": "add",
+      "function_line": 1,
+      "function_span": [
+        7,
+        69
+      ],
+      "change": {
+        "from": "<expression>",
+        "to": "undefined"
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "add"
+      }
+    },
+    {
+      "mutant_id": "e8269f1e25591126",
+      "file": "src/math.ts",
+      "line": 2,
+      "column": 12,
+      "span": [
+        63,
+        64
+      ],
+      "operator": "arithmetic-operator",
+      "function": "add",
+      "function_line": 1,
+      "function_span": [
+        7,
+        69
+      ],
+      "change": {
+        "from": "+",
+        "to": "-"
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "add"
+      }
+    },
+    {
+      "mutant_id": "06d0e4e3f2d6c8b4",
+      "file": "src/math.ts",
+      "line": 6,
+      "column": 10,
+      "span": [
+        129,
+        134
+      ],
+      "operator": "return-value",
+      "function": "isPositive",
+      "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
+      "change": {
+        "from": "<expression>",
+        "to": "undefined"
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "isPositive"
+      }
+    },
+    {
+      "mutant_id": "912d118a627e948c",
+      "file": "src/math.ts",
+      "line": 6,
+      "column": 10,
+      "span": [
+        129,
+        134
+      ],
+      "operator": "relational-operator",
+      "function": "isPositive",
+      "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
+      "change": {
+        "from": "<expression>",
+        "to": "false"
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "isPositive"
+      }
+    },
+    {
+      "mutant_id": "a762ca19e6c1e2c2",
+      "file": "src/math.ts",
+      "line": 6,
+      "column": 12,
+      "span": [
+        131,
+        132
+      ],
+      "operator": "relational-operator",
+      "function": "isPositive",
+      "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
+      "change": {
+        "from": ">",
+        "to": "!="
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "isPositive"
+      }
+    },
+    {
+      "mutant_id": "cb8b48f0c22aa503",
+      "file": "src/math.ts",
+      "line": 6,
+      "column": 12,
+      "span": [
+        131,
+        132
+      ],
+      "operator": "relational-operator",
+      "function": "isPositive",
+      "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
+      "change": {
+        "from": ">",
+        "to": ">="
+      },
+      "disposition": "no_coverage",
+      "test_reach": {
+        "reach": "none-file",
+        "export_name": "isPositive"
+      }
+    }
+  ],
+  "files": [],
+  "test_files": [],
+  "no_test_files": true,
+  "framework_config_checked": true,
+  "skipped_files": [],
+  "unmatched_paths": [],
+  "runner": {
+    "name": "vitest",
+    "package": "vitest",
+    "installed_version": null,
+    "supported_range": ">=4.1.0 <6.0.0",
+    "supported": false,
+    "message": "vitest is not installed; the supported range is >=4.1.0 <6.0.0",
+    "help": "install vitest 4.1.0 or a later version below 6.0.0; a vitest 4.x release from 4.1.0 is in the range"
+  },
+  "exit_code": 0,
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  }
+}

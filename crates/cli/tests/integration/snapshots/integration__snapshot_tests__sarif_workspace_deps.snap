@@ -1,0 +1,918 @@
+---
+source: crates/cli/tests/integration/snapshot_tests.rs
+expression: redact_sarif_version(&json_str)
+---
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "fallow",
+          "version": "[VERSION]",
+          "informationUri": "https://github.com/fallow-rs/fallow",
+          "rules": [
+            {
+              "id": "fallow/unused-file",
+              "shortDescription": {
+                "text": "File is not reachable from any entry point"
+              },
+              "fullDescription": {
+                "text": "Source files that are not reachable from any entry point (such as app entries, scripts, tests, or config files). Detection traces imports from configured entry points. If nothing loads these files dynamically, you can safely delete them."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-file/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-export",
+              "shortDescription": {
+                "text": "Export is never imported"
+              },
+              "fullDescription": {
+                "text": "Named exports that no other module in the project imports, covering both direct exports and re-exports through barrel files. The symbol may still be used locally inside the same file. Exports with a JSDoc tag listed in `keepExportTags` (by default `public`, `internal`, `alpha`, and `beta`) are skipped. In default mode, test imports count as usage; enable `test-only-export` to report exports used only by test files."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-export/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/unused-type",
+              "shortDescription": {
+                "text": "Type export is never imported"
+              },
+              "fullDescription": {
+                "text": "Type-only exports (interfaces, type aliases, and enums used only as types) that no other module imports. They emit no runtime code but add maintenance overhead."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-type/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/private-type-leak",
+              "shortDescription": {
+                "text": "Exported signature references a private type"
+              },
+              "fullDescription": {
+                "text": "Exported values or types whose public TypeScript signature references a non-exported type declared in the same file. Callers cannot name that private type directly, so either export the backing type or remove it from the public signature."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/private-type-leak/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/deprecated-export-in-use",
+              "shortDescription": {
+                "text": "Export marked @deprecated is still referenced"
+              },
+              "fullDescription": {
+                "text": "Exports with a leading `@deprecated` JSDoc tag that are still referenced by at least one reachable file. Each finding reports the reference count, up to 10 sample call sites sorted by path and line, and the deprecation message. A deprecated export with zero references is reported as an unused export instead, flagged as deprecated. References from unreachable files do not count. `public_api` is true if the export is declared in an entry point or re-exported from one, because external callers are not visible and fallow cannot guarantee safe removal. This rule defaults to `warn`. Per-path overrides match the file that declares the export."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/deprecated-export-in-use/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-dependency",
+              "shortDescription": {
+                "text": "Dependency listed but never imported"
+              },
+              "fullDescription": {
+                "text": "Packages listed in `dependencies` that no source file imports or requires. Packages loaded implicitly by a framework or CLI tool may be reported if no fallow plugin recognizes them; add them to `ignoreDependencies` to keep them."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-dependency/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/unused-dev-dependency",
+              "shortDescription": {
+                "text": "Dev dependency listed but never imported"
+              },
+              "fullDescription": {
+                "text": "Packages listed in `devDependencies` that no test file, config file, or script imports. Build tools or presets referenced only by name inside an unrecognized config file may be reported; add them to `ignoreDependencies` to keep them."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-dev-dependency/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-optional-dependency",
+              "shortDescription": {
+                "text": "Optional dependency listed but never imported"
+              },
+              "fullDescription": {
+                "text": "Packages listed in `optionalDependencies` that are never imported. Because optional dependencies are often platform-specific, verify they are not needed on any supported platform before removing them."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-optional-dependency/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-enum-member",
+              "shortDescription": {
+                "text": "Enum member is never referenced"
+              },
+              "fullDescription": {
+                "text": "Enum members that are never referenced anywhere in the codebase. Scope-aware binding analysis tracks all references, including computed property access."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-enum-member/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-class-member",
+              "shortDescription": {
+                "text": "Class member is never referenced"
+              },
+              "fullDescription": {
+                "text": "Public class methods and properties that are never referenced anywhere in the project. Members marked `private` and `#private` are skipped; protected members are checked by `unused-protected-class-member`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-class-member/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-protected-class-member",
+              "shortDescription": {
+                "text": "Protected class member is never referenced"
+              },
+              "fullDescription": {
+                "text": "Class methods and properties marked `protected` that neither the declaring class nor any subclass accesses. Reads via `this` or `super` in the class or a subclass count as usage, and subclass overrides count if the base class calls that member. Classes exported as part of a package's public API are skipped because external callers may subclass them. Production mode ignores references in test files. Defaults to `off`. Known limitations: string-key access (`this[\"member\"]()`) is not tracked, and constructor parameter properties (`constructor(protected readonly x: X)`) are skipped."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-protected-class-member/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/namespace-escape",
+              "shortDescription": {
+                "text": "Namespace binding is used as a whole value, so its exports are not checked"
+              },
+              "fullDescription": {
+                "text": "A namespace import (`import * as Ns`) used as a whole value: passed as a function argument, assigned, cast, spread, read via a computed key, inspected with calls like `Object.keys(Ns)`, or re-exported with `export { Ns }`. Because fallow cannot determine which members are read, it marks every export of the target module (and its re-exported modules) as used, hiding them from `unused-export` and `unused-type`. Reported on the import with the count of hidden exports; bindings that hide zero exports are skipped. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/namespace-escape/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/test-only-export",
+              "shortDescription": {
+                "text": "Export is used only by test-side files"
+              },
+              "fullDescription": {
+                "text": "An export used only by test-side files. By default the rule checks values. Set `testOnlyExports.includeTypes` to `true` to include type aliases and interfaces. Test-side files are those excluded by `--production`: tests, stories, fixtures, benchmarks, `production.ignore` globs, and helpers reachable only from tests. Any file reachable from a runtime or support entry point counts as production code. In default mode, test imports count as uses. In `--production` mode, this rule does not run and `unused-export` or `unused-type` can report the export. Entry-point exports, `keepExportTags`, `ignoreExports`, and plugin rules exempt exports just as in `unused-export`. `colocated_only` is true if every test-side importer is in the same directory as the declaring file, which often indicates an intentional test seam. Test-only usage does not mark an `@expected-unused` tag as stale. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/test-only-export/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/test-only-file",
+              "shortDescription": {
+                "text": "Source file is reachable only from test-side files"
+              },
+              "fullDescription": {
+                "text": "A non-test, non-production-entry source file that is not reachable from any production entry point, while at least one test-side file reaches it. Because tests import it, default mode does not report it as `unused-file`. In `--production` mode, this rule does not run because `unused-file` already reports such files. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/test-only-file/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/unconsumed-workspace-export",
+              "shortDescription": {
+                "text": "Private workspace package.json#exports subpath is not imported by any other workspace"
+              },
+              "fullDescription": {
+                "text": "A concrete subpath declared in `package.json#exports` of a private workspace package (`private: true` and not matched by `publicPackages`) that no file outside that workspace imports. Wildcard patterns (`*`), `./package.json`, `null` restricted subpaths, and non-code static assets are skipped. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unconsumed-workspace-export/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/unused-package-import",
+              "shortDescription": {
+                "text": "Package.json #imports key is not imported by any file in the package"
+              },
+              "fullDescription": {
+                "text": "A `#...` subpath mapping key declared in `package.json#imports` that no file in the owning package imports. Wildcard patterns (`#utils/*`) are credited when any specifier in that package matches them, and `null` restricted keys are skipped. Production mode skips this rule and reports no findings. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-package-import/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/missing-package-target",
+              "shortDescription": {
+                "text": "Target file referenced by package.json imports or exports does not exist"
+              },
+              "fullDescription": {
+                "text": "A local target path (`./...`) referenced by a concrete key in `package.json#imports` or `package.json#exports` that does not exist on disk and does not map to a discovered source file or gitignored build output. Wildcard patterns (`*`), `./package.json`, `null` restricted entries, and bare package specifiers in `#imports` are skipped. Defaults to `off`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/missing-package-target/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/low-signal-test",
+              "shortDescription": {
+                "text": "Test provides weak or noisy verification signal"
+              },
+              "fullDescription": {
+                "text": "A test case or test file that matches a test-integrity category: `empty-test-body` (empty callback body; skips `it.todo` and `it.skip`), `smoke` (no assertion, or only weak existence or non-throw assertions; a `@ts-expect-error` comment or a Testing Library throwing query (`getBy*`, `getAllBy*`, `findBy*`, `findAllBy*`) counts as an assertion), `discarded-test-result` (standalone `expect()` without a matcher, or an unawaited `expect().resolves`/`rejects`, `expect.poll()`, `expect.element()`, or `assert.rejects()`/`doesNotReject()` call), `no-production-reach` (a test file whose transitive runtime imports reach zero production modules), `mock-call-mirror` (only call assertions on a spy or a mocked collaborator; a function double that the test file makes, with `vi.fn()`, `jest.fn()` or a same-file factory, and hands to the code under test is an output of that code, so a call assertion on it does not count), `real-timer-wait` (awaits real time without fake timers), `wall-clock-perf` (asserts elapsed wall-clock time), `duplicate-table-case` (a `.each` table repeats an earlier row), or opt-in `unguarded-assertion-loop` (assertions run only inside a loop without a non-empty guard). Defaults to `warn`. When the project does not set or select the rule, only `empty-test-body`, `discarded-test-result` and `duplicate-table-case` run. Set the rule in `rules` to run every category except `unguarded-assertion-loop`. Configure `lowSignalTests.categories` to select categories, and `lowSignalTests.keep` to exempt test files whose static import reach includes a matching source file. Production mode skips test files and reports no findings."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/low-signal-test/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/missing-unique-constraint",
+              "shortDescription": {
+                "text": "Create checks for an existing row, but no unique constraint covers the checked fields"
+              },
+              "fullDescription": {
+                "text": "A Prisma or Drizzle create that runs only when a read of the same table finds no row, while no primary key and no unique constraint covers the compared fields. Two requests at the same time can both find no row, and both create it. The rule reads `.prisma` files, Drizzle tables, and the unique indexes in SQL migrations. A partial unique index covers its columns. A constraint with a field that the read compares with `null` does not cover the check, because a database permits several rows with `NULL`. The rule reports nothing for a function that takes a lock or uses a serializable transaction, for an insert with `onConflict*`, for a create in a loop after a read outside the loop, for a read with `orderBy`, and for test files and seed files. Defaults to `warn`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/missing-unique-constraint/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-namespace-member",
+              "shortDescription": {
+                "text": "Namespace member is never referenced"
+              },
+              "fullDescription": {
+                "text": "Exported members inside an exported TypeScript namespace that nothing references. Nested members use dotted names (`Inner.x`). Using the namespace as a whole value (passing it as an argument, aliasing it, or spreading it) marks all of its members as used. Declaration files, `declare global`, module augmentations, and entry-point public APIs are skipped. Defaults to `warn`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-namespace-member/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-store-member",
+              "shortDescription": {
+                "text": "Store member is never accessed by any consumer"
+              },
+              "fullDescription": {
+                "text": "Pinia store members (`state`, `getters`, or `actions` keys, or keys returned from a setup store) that are never accessed anywhere in the project. The store itself is imported, so the file is reachable, but that member is unused. Defaults to `warn` because Pinia plugins and dynamic dispatch can access store members dynamically. Runs only when `pinia` or `@pinia/nuxt` is a declared dependency."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-store-member/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unresolved-import",
+              "shortDescription": {
+                "text": "Import could not be resolved"
+              },
+              "fullDescription": {
+                "text": "Import specifiers that cannot be resolved to a file on disk. Common causes include deleted files, path typos, missing `tsconfig` path aliases, and uninstalled packages."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unresolved-import/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unlisted-dependency",
+              "shortDescription": {
+                "text": "Dependency used but not in package.json"
+              },
+              "fullDescription": {
+                "text": "Packages imported without a matching declaration in `package.json`. This includes workspace packages imported from the repository root: npm workspace links make a package resolvable without declaring it as a dependency. Package self-references are allowed. Private packages and tooling may rely on ancestor declarations, while publishable runtime code must declare its own dependencies."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unlisted-dependency/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/unlisted-binary",
+              "shortDescription": {
+                "text": "Binary used but provided by no installed package"
+              },
+              "fullDescription": {
+                "text": "Binaries invoked with a literal command name in `package.json` scripts or process calls (`spawn`, `execSync`, `execa`, zx or execa `$` templates, `Bun.spawn`) that no installed or declared package provides. A binary counts as provided if it exists in `node_modules/.bin`, is declared in `bin` by a dependency or workspace package, or maps to a declared dependency. Shell builtins, commands fetched via `npx` or `pnpm dlx`, and common operating-system tools are skipped. Requires installed dependencies and reports nothing without a root `node_modules` directory. Defaults to `warn`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unlisted-binary/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/duplicate-export",
+              "shortDescription": {
+                "text": "Export name appears in multiple modules"
+              },
+              "fullDescription": {
+                "text": "The same export name is defined in multiple modules, making it easy to import from the wrong file. Consider renaming or consolidating the duplicates."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/duplicate-export/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/duplicate-export-alias",
+              "shortDescription": {
+                "text": "One module exports one binding under two or more names"
+              },
+              "fullDescription": {
+                "text": "A module exports the same binding under two or more names, such as `export const layer = make(); export default layer;` or `export { a, a as b }`. Callers can then import the same value under multiple names. fallow groups a file's exports by binding (either a local binding or a named re-export's source and imported name). Value and type-only exports are grouped separately, with plain specifiers for type-only declarations joining the type group. Separate bindings that share an initializer are not reported. `export *`, CommonJS files (`export =`, `module.exports`), component files, and unreachable files are skipped. `ignoreExports` exempts an entire file with `*` or a binding if any of its names is listed. Defaults to `warn`. Unlike `duplicate-export`, which flags the same export name across different files, this rule flags aliases of one binding in the same file."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/duplicate-export-alias/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/type-only-dependency",
+              "shortDescription": {
+                "text": "Production dependency only used via type-only imports"
+              },
+              "fullDescription": {
+                "text": "Production dependencies imported only via `import type`. Because type imports are stripped at compile time and emit no runtime code, these packages can move to `devDependencies`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/type-only-dependency/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/test-only-dependency",
+              "shortDescription": {
+                "text": "Production dependency only imported by test files"
+              },
+              "fullDescription": {
+                "text": "Production dependencies imported only by test files. Because production entry points do not need them at runtime, they can usually move to `devDependencies`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/test-only-dependency/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/dev-dependency-in-production",
+              "shortDescription": {
+                "text": "devDependency imported by production code with a runtime import"
+              },
+              "fullDescription": {
+                "text": "A package in `devDependencies` that production code (non-test, non-config files) imports as a runtime value. Whether to move it to `dependencies` depends on how you deploy: a production-only install (`pnpm install --prod`) omits `devDependencies`, breaking runtime imports, whereas a bundled build that inlines the package resolves nothing at runtime. Type-only imports (`import type`) are ignored because types are erased at build time, and packages already listed in `dependencies`, `peerDependencies`, or `optionalDependencies` are skipped. Private apps whose framework plugin proves self-contained production output (SvelteKit, Nuxt, Nitro, Next.js static export, Astro static builds, and pure client Vite SPAs) are also skipped unless a script or Dockerfile runs a production-only install."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/dev-dependency-in-production/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/circular-dependency",
+              "shortDescription": {
+                "text": "Circular dependency chain detected"
+              },
+              "fullDescription": {
+                "text": "A cycle in the module import graph. Circular dependencies cause partial module loads in CommonJS and initialization-order bugs in ESM. Break cycles by extracting shared code."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/circular-dependency/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/re-export-cycle",
+              "shortDescription": {
+                "text": "Two or more barrel files re-export from each other in a loop"
+              },
+              "fullDescription": {
+                "text": "A barrel file re-exports from another barrel file that loops back to the first. Imports from any file in the cycle can silently resolve to `undefined` because the re-export chain never terminates. Remove any `export * from` or `export { ... } from` statement that points back into the cycle to break the loop. A single barrel file re-exporting from itself (often left behind after a rename) is reported under the same rule with kind `self-loop`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/re-export-cycle/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/package-cycle",
+              "shortDescription": {
+                "text": "Two or more workspace packages import each other in a loop"
+              },
+              "fullDescription": {
+                "text": "Workspace packages whose resolved imports form a cycle. Because fallow builds this graph at the package level, a package cycle can exist even without any file-level circular dependency. Imports from test, spec, story, fixture, and tooling config files are excluded since they are outside the package build. Packages in a cycle cannot be built in topological order. Each hop includes a sample import and a `type_only` flag (type-only hops still affect declaration builds). Break one hop, for example by moving shared code into a third workspace package that both packages import."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/package-cycle/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/boundary-violation",
+              "shortDescription": {
+                "text": "Import crosses a configured architecture boundary"
+              },
+              "fullDescription": {
+                "text": "A module imports from a zone disallowed by configured boundary rules. Boundary rules enforce layered architectures, feature slices, and package ownership."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/boundary-violation/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/boundary-coverage",
+              "shortDescription": {
+                "text": "Source file matches no configured architecture boundary zone"
+              },
+              "fullDescription": {
+                "text": "An analyzed source file (including unreachable files) does not match any configured boundary zone while `boundaries.coverage.requireAllFiles` is enabled. Add the file to a zone pattern, move it into an existing zone, or allowlist generated and intentionally unzoned paths with `boundaries.coverage.allowUnmatched`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/boundary-coverage/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/boundary-call-violation",
+              "shortDescription": {
+                "text": "Zoned file calls a callee its zone forbids"
+              },
+              "fullDescription": {
+                "text": "A file inside a boundary zone calls or constructs a target matching one of the zone's `boundaries.calls.forbidden` patterns. This syntactic check matches both the written callee path and the import-resolved canonical path on call and `new` expressions, and applies only to files matched by a zone. Move the call behind an allowed abstraction, or update the zone's forbidden patterns."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/boundary-call-violation/",
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "fallow/policy-violation",
+              "shortDescription": {
+                "text": "Usage violates a configured rule-pack or bannedDependencies policy"
+              },
+              "fullDescription": {
+                "text": "A call, import, export, catalogue-derived effect, proof producer, or banned dependency violates a configured rule pack (`rulePacks`) or top-level `bannedDependencies`. Banned dependencies check root and workspace `package.json` manifests (including `npm:` aliases) and source imports, re-exports, `require()`, literal `import()`, and `require.resolve()` calls, defaulting to `error` severity. Rule-pack call rules match call and `new` expressions against both written and import-resolved canonical callees, effect rules match calls only, and import rules match the raw specifier. Follow the rule's message, replace or remove the banned dependency, scope the rule with `files`, `exclude`, `workspaces`, `allowWorkspaces`, `zones`, or `sections`, or adjust its severity."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/policy-violation/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/invalid-client-export",
+              "shortDescription": {
+                "text": "\"use client\" file exports a server-only / route-config name"
+              },
+              "fullDescription": {
+                "text": "A file with the `\"use client\"` directive also exports a Next.js server-only or route-segment config name (such as `metadata`, `generateMetadata`, `revalidate`, `generateStaticParams`, or an HTTP method like `GET` or `POST`). Next.js rejects this at build time. Move the server-only export to a server component, `route.ts`, or separate module without `\"use client\"`, or remove the directive if the file does not need to be a client boundary. Runs only when the project depends on `next`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/invalid-client-export/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/mixed-client-server-barrel",
+              "shortDescription": {
+                "text": "Barrel re-exports both a \"use client\" module and a server-only module"
+              },
+              "fullDescription": {
+                "text": "A barrel file re-exports from both a `\"use client\"` module and a server-only module (a module with `\"use server\"`, an import of `server-only`, or a server-only Next.js API such as `next/headers`). Importing one export from a mixed barrel pulls the other side across the React Server Components boundary. Type-only re-exports are ignored, and re-exporting a client module alongside a plain utility with no directive is allowed. Split the barrel file so client and server-only modules are re-exported separately. Runs only when the project depends on a React Server Components bundler: `next`, `waku`, `@lazarv/react-server`, `react-server-dom-webpack`, `react-server-dom-vite`, `react-server-dom-parcel`, or `@vitejs/plugin-rsc`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/mixed-client-server-barrel/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/misplaced-directive",
+              "shortDescription": {
+                "text": "\"use client\" / \"use server\" directive is not in the leading position and is ignored"
+              },
+              "fullDescription": {
+                "text": "A `\"use client\"` or `\"use server\"` directive appears after another statement such as an `import` or `const`. React Server Components bundlers recognize these directives only at the top of the file before any other statement; placed later, the string is parsed as a no-op expression and ignored, leaving the file treated as a server module. Move the directive to the top of the file, above every import. Runs only when the project depends on a React Server Components bundler: `next`, `waku`, `@lazarv/react-server`, `react-server-dom-webpack`, `react-server-dom-vite`, `react-server-dom-parcel`, or `@vitejs/plugin-rsc`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/misplaced-directive/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unprovided-inject",
+              "shortDescription": {
+                "text": "inject() / getContext() reads a key that no provide() / setContext() supplies"
+              },
+              "fullDescription": {
+                "text": "A Vue `inject(KEY)` or Svelte `getContext(KEY)` call reads an imported or module-local symbol key that no matching `provide(KEY)` or `setContext(KEY)` supplies anywhere in the project. The read resolves to `undefined` at render time. Add a matching provider or remove the unused inject. Defaults to `warn` because a provider may be registered outside the analyzed project (for example in a plugin or host app). String-literal keys and keys imported from external packages are skipped."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unprovided-inject/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/write-outside-transaction",
+              "shortDescription": {
+                "text": "A database write in a transaction callback uses the outer client"
+              },
+              "fullDescription": {
+                "text": "A direct Prisma or Drizzle write in the callback of an interactive transaction uses the client that opened the transaction, not the transaction client. The write normally runs on another connection. It stays in the database when the transaction rolls back, and it can wait for a lock or for a free connection. Defaults to `warn`. Set the rule to `off`, for the project or in an override, when the project carries the transaction through `AsyncLocalStorage`: the outer client is then in the transaction. The rule skips a callback without a parameter, so it does not report a callback that forgets the transaction client completely. It also does not report reads, `db.execute(...)`, writes in nested functions such as `items.map(...)`, writes in functions that the callback calls, synchronous Drizzle callbacks, test files, or writes in a `catch` clause or before a `throw`. No finding is not proof that all writes are in the transaction. A Drizzle instance on one `pg` `Client` shares its connection with the transaction. Use the transaction client there too."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/write-outside-transaction/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unrendered-component",
+              "shortDescription": {
+                "text": "A component is reachable through a barrel but rendered nowhere"
+              },
+              "fullDescription": {
+                "text": "A component is reachable in the module graph (typically via a barrel file re-export) but rendered nowhere in the project. Covers Vue, Svelte, and Astro single-file components, Angular components with an element selector, and Lit elements. For single-file components, fallow checks for `<Tag>` usage, `:is` or `this=` bindings, `components` or `app.component` registration, `h()` or auto-import calls, and script value reads. The component escapes `unused-file` and `unused-export` because the barrel file re-exports it, yet nothing renders it. Render the component or delete both the component and its re-export. Defaults to `warn` because dynamic rendering (such as `<component :is>` with a non-literal value) cannot be resolved statically. Entry-point components (route pages, layouts, `App.vue`) and components re-exported from a non-private package entry point are skipped."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unrendered-component/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-component-prop",
+              "shortDescription": {
+                "text": "A Vue, Svelte, or React component prop is referenced nowhere in its own component"
+              },
+              "fullDescription": {
+                "text": "A declared component prop that is never read inside its component. The rule checks a Vue `<script setup>` `defineProps` prop, a Svelte 5 `$props()` prop, and a React or Preact prop. For React, it checks the props that the first parameter destructures. It also checks the members of a same-file props type, and reports a member that no component of the type destructures or reads. Framework type checkers validate caller-side prop types but do not catch unread props inside the component. The rule skips a prop that the component can forward or read dynamically. In Vue, these cases are `$attrs` fallthrough, whole-object props access, `defineExpose`, `defineModel`, and imported prop-type aliases. In Svelte, they are rest, computed, nested, and whole-object `$props()` patterns. In React, they are rest spreads (`{...rest}`), computed keys, spread-forwarded props, props passed as an object to a hook, and a `memo` comparator. The rule skips an imported, exported, generic or extended React props type. It also skips a props type or component that the file uses in another way. It skips an exported public-API component, and each props type that such a component shares with a local component. The rule never reports `key`, `ref`, or a `_props` parameter without a reference. It also skips a member that only selects an arm of a union. For example, `onExport?: never` forbids the prop, and `paged?: false` accepts only `false` or `undefined`. The default severity is `warn`. Remove the prop or suppress the finding."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-component-prop/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/absent-component-prop",
+              "shortDescription": {
+                "text": "Known reachable callers omit an optional prop consumed inside its component"
+              },
+              "fullDescription": {
+                "text": "An optional component prop is read inside the component, yet none of its inspected reachable callers ever pass it. Each finding includes the declaration, framework, whether a default exists, and caller locations. Supports React, Preact, Solid, Qwik, Vue, Svelte, Astro, Angular, Lit, and Ember. Components with unknown prop spreads, dynamic or escaped references, ambiguous bindings, incomplete signatures, or public API exports are skipped. Opt-in: enable `absent-component-prop` explicitly (defaults to `off`). Review defaults and API intent manually, since static analysis cannot prove runtime unreachability."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/absent-component-prop/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/constant-parameter",
+              "shortDescription": {
+                "text": "Each visible call passes a function parameter in the same way"
+              },
+              "fullDescription": {
+                "text": "A parameter of a module-scope function receives the same literal at every visible call (`identical-argument`), an optional parameter is never passed (`never-passed`), or a defaulted identifier parameter receives a defined literal or object literal at every visible call (`unused-default`; with `--type-aware`, also non-literal arguments whose type excludes `undefined`). Each finding reports the constant value when applicable, call count, call sites, and how many conditions test that parameter (highlighting branches that cannot run). Opt-in: enable `constant-parameter` explicitly (defaults to `off`). Reported only when every caller is statically visible and at least two calls exist. Skipped for public API and entry-point exports, plugin-referenced exports, dynamic imports, CommonJS, escaped namespaces, functions passed as values or invoked via `call`, `apply`, or `bind`, template hosts, direct `eval`, classic scripts, framework auto-imports, open contracts (`arguments`, overloads, reassigned bindings, decorators, generators), and modules with parse errors that could import the function. Recursive self-calls forwarding an optional parameter prevent `never-passed`. For object-pattern parameters, fallow checks each option key independently (never set, or always set to the same literal). Reassigned parameters, rest parameters, array patterns, and object patterns with a default other than `{}` are skipped. Default mode includes test callers; `--production` counts only production callers. Review manually, because static analysis cannot rule out external callers."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/constant-parameter/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/unused-return-key",
+              "shortDescription": {
+                "text": "Callers read other keys of a returned object but never read this key"
+              },
+              "fullDescription": {
+                "text": "Set `unused-return-key` to `warn` or `error` to enable this rule. The default is `off`. Fallow checks a module-level function with no declared return type and one object literal as its only return value. Fallow must see every caller, as for `constant-parameter`. One call is sufficient. Each caller must read a property by name or destructure the result without a rest element. Fallow follows these reads through `await` and a `const` binding. A method that reads a key through `this` keeps that key. Fallow skips the function if the literal contains a spread or a computed key. It also skips the function if code passes the result elsewhere, changes it, or reads a dynamic key."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-return-key/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/unused-component-emit",
+              "shortDescription": {
+                "text": "A Vue <script setup> defineEmits event is emitted nowhere in its own component"
+              },
+              "fullDescription": {
+                "text": "A Vue `<script setup>` `defineEmits` event that is never emitted inside the component (no matching `emit('<name>')` call). `vue-tsc` and Volar validate caller-side listeners but do not flag events the component never fires. Skips components with `$attrs` fallthrough, whole-object emit usage, `defineExpose`, `defineModel`, or imported emit-type aliases. Defaults to `warn`; remove the event or suppress the finding."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-component-emit/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-component-input",
+              "shortDescription": {
+                "text": "An Angular @Input() / signal input() / model() input is read nowhere in its own component"
+              },
+              "fullDescription": {
+                "text": "An Angular `@Input()`, signal `input()`, or `model()` declaration that is never read in the component's template (inline or external) or class body. Neither the Angular compiler nor `@angular-eslint` flags unread inputs. Detection errs on the side of caution: any template reference, class-body member access, or bare identifier read with that name counts as used, and components with an unresolved `extends` clause are skipped because a base class may read the input. `model()` declarations are checked only as inputs. Defaults to `warn`; remove the input or suppress the finding. Runs only when the project depends on `@angular/core`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-component-input/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-component-output",
+              "shortDescription": {
+                "text": "An Angular @Output() / signal output() output is emitted nowhere in its own component"
+              },
+              "fullDescription": {
+                "text": "An Angular `@Output()` or signal `output()` declaration that is never emitted inside the component (no `this.<output>.emit(...)` call). Neither the Angular compiler nor `@angular-eslint` flags unemitted outputs. Any `this.<output>.emit` call or value read of `this.<output>` that could forward the emitter counts as used, and components with an unresolved `extends` clause are skipped. Implicit outputs from `model()` are never flagged. Defaults to `warn`; remove the output or suppress the finding. Runs only when the project depends on `@angular/core`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-component-output/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-svelte-event",
+              "shortDescription": {
+                "text": "A Svelte component dispatches a createEventDispatcher event whose name is listened to nowhere in the project"
+              },
+              "fullDescription": {
+                "text": "A Svelte component dispatches a custom event via `createEventDispatcher` (for example `dispatch('save')`) that no component in the project listens for. Single-file tools like `eslint-plugin-svelte` and `svelte-check` cannot detect missing listeners across files. fallow collects every `on:<name>` binding on component tags across the project (including bare event forwarding) and flags dispatched event names with no listener. Components that call `dispatch` with a non-literal event name or pass `dispatch` as a value are skipped. Lowercase DOM element events like `on:click` are ignored, and any listener matching the name on any component marks it as used. Defaults to `warn`; remove the unused event or add a listener. Runs only when the project depends on `svelte`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-svelte-event/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-server-action",
+              "shortDescription": {
+                "text": "A Next.js Server Action exported from a \"use server\" file is referenced by no code in the project"
+              },
+              "fullDescription": {
+                "text": "A Next.js Server Action exported from a `\"use server\"` file that no code in the project references via an import call, `action={fn}` prop, or `<form action={fn}>`. Next.js still registers a generated action ID for exported server actions, so an unused action remains a reachable HTTP endpoint even when nothing in the app calls it. Single-file linters like `eslint-plugin-next` cannot detect cross-file usage. Defaults to `warn`; connect the action to a caller or delete it. Runs only when the project depends on `next`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-server-action/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-load-data-key",
+              "shortDescription": {
+                "text": "A SvelteKit load() or React Router / Remix loader return-object key is read by no consumer"
+              },
+              "fullDescription": {
+                "text": "A key returned by a SvelteKit route `load()` (`+page.ts`, `+page.server.ts`, and `.js` variants) or a React Router or Remix route `loader` or `clientLoader` that no component reads. Unused keys still execute server fetches or database queries on every request even though nothing renders them. For SvelteKit, fallow tracks `data.<key>` in the sibling `+page.svelte` and `page.data.<key>` (`$app/state`) or `$page.data.<key>` (`$app/stores`) project-wide. For React Router and Remix, it tracks `useLoaderData()` and `loaderData.<key>` reads in the route module. Skips spreads, non-literal, multi-return, computed-key, or wrapped return values; routes forwarding the whole `data` object; `+page.server.ts` files whose universal `+page.ts` sibling forwards `data`; resource routes without a default export component; `Response.json(...)` returns; and all SvelteKit routes if `page.data` or `$page.data` is used as a whole object anywhere. Defaults to `warn` with no auto-fix (fetches can have side effects); remove the key or read it in a component. Runs only when the project depends on `@sveltejs/kit`, `react-router`, `react-router-dom`, `@react-router/dev`, or a `@remix-run/*` package."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-load-data-key/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-effect-layer",
+              "shortDescription": {
+                "text": "An Effect layer is composed only into layers that nothing uses"
+              },
+              "fullDescription": {
+                "text": "An Effect `Layer` definition (a module-scope `const` or class static property such as `static layer = Layer.effect(this, make)`) referenced only inside other unused layer definitions, never reaching `Effect.provide`, `ManagedRuntime.make`, `Layer.launch`, or any other runtime call. fallow builds a dependency graph from `Layer.*` initializers and `.pipe(Layer.*)` chains, treating any value reference outside a layer definition (including functions and tests) as a root. Layers with zero references are handled by `unused-export` or `unused-class-member`; this rule catches the remaining unused layers in a dead composition and lists the unused layers that reference them. Defaults to `warn`. Runs only when the project depends on `effect`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-effect-layer/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-tagged-error",
+              "shortDescription": {
+                "text": "An Effect tagged error class is referenced only as a type or a catchTag string, and no code constructs or fails with it"
+              },
+              "fullDescription": {
+                "text": "A class extending `Data.TaggedError(\"X\")` or `Schema.TaggedError<Self>()(\"X\", ...)` that appears in type positions or `catchTag(\"X\")` handlers but is never used as a runtime value. Any value reference counts as producing the error, including `new X()`, `X.make`, `Schema.Union(X)`, API or RPC error declarations, or passing the class to a function. Classes with zero references are reported by `unused-export` instead. Each finding lists the matching `catchTag` handlers. Defaults to `warn`. Runs only when the project depends on `effect`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-tagged-error/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unproduced-catch-tag",
+              "shortDescription": {
+                "text": "A catchTag handler names a project error tag that no code produces"
+              },
+              "fullDescription": {
+                "text": "A `catchTag(\"X\", ...)` or `catchTags({ X: ... })` handler whose matching project error classes are never constructed or failed with, and where no `_tag: \"X\"` object literal or tagged constructor produces that tag. Tags not declared by any project class are skipped because they may come from dependencies, and built-in Effect tags such as `TimeoutException` are ignored. Reported only when `unused-tagged-error` does not already report the class (because that rule is off or suppressed). Defaults to `warn`. Runs only when the project depends on `effect`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unproduced-catch-tag/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/route-collision",
+              "shortDescription": {
+                "text": "Two or more Next.js App Router route files resolve to the same URL"
+              },
+              "fullDescription": {
+                "text": "Two or more Next.js App Router route files (`page` or `route` handlers) resolve to the same URL within an app root. Route groups `(name)` and parallel slots `@name` do not affect the URL, so `app/(marketing)/about/page.tsx` and `app/(shop)/about/page.tsx` both map to `/about`. Next.js fails the build when a URL maps to more than one page or route handler; fallow reports all colliding files at once instead of only the first. Checks are scoped per app root, so independent Next.js apps in a monorepo can share paths. Files under private `_folder` directories or intercepting markers `(.)`, `(..)`, and `(...)` are excluded. Move or merge the conflicting files manually. Runs only when the project depends on `next`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/route-collision/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/dynamic-segment-name-conflict",
+              "shortDescription": {
+                "text": "Sibling Next.js dynamic route segments use different slug names at the same position"
+              },
+              "fullDescription": {
+                "text": "Two or more sibling dynamic segments at the same Next.js App Router path level use different parameter names (such as `[id]` and `[slug]`, or a catch-all `[...x]` alongside an optional catch-all `[[...x]]`). Next.js builds succeed, but both dev and production throw \"You cannot use different slug names for the same dynamic path\" on the first request. Each level allows one name for single segments and one for either a catch-all or an optional catch-all (not both). A single segment beside a catch-all (`[slug]` and `[...rest]`) is valid. Route groups are transparent and parallel slots branch independently, so only true sibling segments conflict. Rename the conflicting segments to one consistent parameter name. Runs only when the project depends on `next`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/dynamic-segment-name-conflict/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/stale-suppression",
+              "shortDescription": {
+                "text": "Suppression comment or tag no longer matches any finding"
+              },
+              "fullDescription": {
+                "text": "A `fallow-ignore-next-line`, `fallow-ignore-file`, or `@expected-unused` suppression that does not match any active finding. The underlying problem was resolved, leaving an unused comment behind. Remove it."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/stale-suppression/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/missing-suppression-reason",
+              "shortDescription": {
+                "text": "Suppression comment omits a required reason"
+              },
+              "fullDescription": {
+                "text": "A `fallow-ignore-next-line` or `fallow-ignore-file` suppression omits the reason required by `requireSuppressionReason`. Add a short explanation after the suppression token, or remove the suppression if it is unnecessary."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/missing-suppression-reason/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/unused-catalog-entry",
+              "shortDescription": {
+                "text": "Catalog entry not referenced by any workspace package"
+              },
+              "fullDescription": {
+                "text": "An entry in a package manager catalog (`pnpm-workspace.yaml` `catalog:` or `catalogs:`, or Bun root `package.json` `workspaces.catalog` or `workspaces.catalogs`) that no workspace `package.json` dependency or active pnpm override references via the `catalog:` protocol. Active pnpm override sources depend on `packageManager`: `pnpm-workspace.yaml` `overrides` (skipped for pnpm before 10.5.1, or pnpm 10 and earlier when the root `package.json` declares non-empty `pnpm.overrides` or `resolutions`), root `package.json` `pnpm.overrides` (skipped for pnpm 11 and later), and root `package.json` `resolutions` (read only for pnpm 10 and earlier). Delete unused entries once every workspace stops referencing them. See also `fallow/unresolved-catalog-reference`, which reports `catalog:` references missing from the catalog."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-catalog-entry/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/empty-catalog-group",
+              "shortDescription": {
+                "text": "Named catalog group has no entries"
+              },
+              "fullDescription": {
+                "text": "A named group under `catalogs:` in `pnpm-workspace.yaml` or Bun root `package.json` contains no package entries. Empty named groups are usually left behind after removing the last entry. The default `catalog` map is skipped because some projects keep it as a placeholder."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/empty-catalog-group/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unresolved-catalog-reference",
+              "shortDescription": {
+                "text": "package.json references a catalog that does not declare the package"
+              },
+              "fullDescription": {
+                "text": "A workspace `package.json` declares a dependency with the `catalog:` or `catalog:<name>` protocol, but that catalog has no entry for the package, causing installs to fail. Add the package to the named catalog, point the reference to a catalog that declares it, or replace it with an explicit version. fallow scans `dependencies`, `devDependencies`, `peerDependencies`, and `optionalDependencies` in every workspace `package.json`, along with active pnpm override sources: `pnpm-workspace.yaml` `overrides` (skipped for pnpm before 10.5.1, or pnpm 10 and earlier when the root `package.json` declares non-empty `pnpm.overrides` or `resolutions`), root `package.json` `pnpm.overrides` (skipped for pnpm 11 and later), and root `package.json` `resolutions` (read only for pnpm 10 and earlier). It reads `pnpm-workspace.yaml` catalogs when present, otherwise Bun root `package.json` catalogs. See also `fallow/unused-catalog-entry`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unresolved-catalog-reference/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/unused-dependency-override",
+              "shortDescription": {
+                "text": "Package-manager override target is not declared or resolved"
+              },
+              "fullDescription": {
+                "text": "A package-manager override whose target package is neither declared by any workspace package nor present in the active readable lockfile (`pnpm-lock.yaml`, `package-lock.json`, `npm-shrinkwrap.json`, or `bun.lock`). Supported sources are `pnpm-workspace.yaml` `overrides` (skipped for pnpm before 10.5.1, or pnpm 10 and earlier when the root `package.json` declares non-empty `pnpm.overrides` or `resolutions`), `package.json#pnpm.overrides` (skipped for pnpm 11 and later), npm or Bun top-level `package.json#overrides`, and Bun `package.json#resolutions`. Without a readable lockfile, pnpm and npm projects fall back to workspace manifests and attach a `hint` so you can review transitive security pins before removing them; Bun projects with only binary `bun.lockb` report a workspace diagnostic and emit no unused-override finding until a text `bun.lock` exists. Delete the override, refresh a stale lockfile, or add the entry to `ignoreDependencyOverrides` if you keep it intentionally. See also `fallow/misconfigured-dependency-override`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/unused-dependency-override/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/misconfigured-dependency-override",
+              "shortDescription": {
+                "text": "Package-manager override has an unparsable key or value"
+              },
+              "fullDescription": {
+                "text": "A package-manager override whose key or value does not match its package manager's override grammar. Supported sources are `pnpm-workspace.yaml#overrides` (skipped for pnpm before 10.5.1, or pnpm 10 and earlier when the root `package.json` declares non-empty `pnpm.overrides` or `resolutions`), `package.json#pnpm.overrides` (skipped for pnpm 11 and later), npm or Bun top-level `package.json#overrides`, and Bun `package.json#resolutions`. Common mistakes include an empty key or value, a malformed version selector (`@types/react@<<18`), or an unbalanced parent matcher (`react>`). The package manager may reject or ignore the entry. Fix the key or value to match the package manager's syntax, or delete the entry. See also `fallow/unused-dependency-override`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/misconfigured-dependency-override/",
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "fallow/prop-drilling",
+              "shortDescription": {
+                "text": "A React/Preact prop is forwarded unchanged through 2 or more components to a distant consumer"
+              },
+              "fullDescription": {
+                "text": "A React or Preact prop is forwarded unchanged through two or more components before a component actually reads it (at least one pass-through component between the source and target). Detection matches when the received identifier appears only as the root of forwarded JSX attributes (so `<Child userName={user.name}/>` counts as forwarding `user`), regardless of attribute renaming. Each finding records the source, every pass-through hop, and the final component with file, line, and name, so you can colocate the component with its data, move the value into React context, or use component composition instead. Opt-in health signal (defaults to `off`): set `prop-drilling: \"warn\"` or `\"error\"` in `rules`. Warnings never fail a gate even with strict flags. Per-file overrides match the source hop and can enable the rule locally; suppressed and baselined chains do not gate. Chains containing `{...props}` spreads, `cloneElement`, render props, children-as-function, context providers (`*.Provider`), or ambiguous hops are skipped. Runs only when the project depends on `react`, `react-dom`, `next`, or `preact`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/prop-drilling/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/thin-wrapper",
+              "shortDescription": {
+                "text": "A React/Preact component whose whole body is a single spread-forwarded child render (a candidate for inlining)"
+              },
+              "fullDescription": {
+                "text": "A React or Preact component whose entire body returns a single capitalized component forwarding its own props via a bare spread (`return <Child {...props}/>`), with no host wrapper, extra children, named attributes, hooks, branches, or other statements. Because it adds no behavior, it is a candidate for inlining at call sites or deleting. Opt-in (defaults to `off`): enable with `thin-wrapper: \"warn\"` in `rules`. Skips `forwardRef` and `memo` wrappers, exported components, context providers (`*.Provider`), `cloneElement` and render-prop forwards, wrappers passing any named attribute alongside the spread, self-renders, and unresolvable or member-expression children. TypeScript-only type-narrowing wrappers (`const StrictButton = (p: StrictProps) => <Button {...p}/>`) are a known limitation because fallow analyzes syntax without resolving types; suppress them inline. Runs only when the project depends on `react`, `react-dom`, `next`, or `preact`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/thin-wrapper/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            },
+            {
+              "id": "fallow/duplicate-prop-shape",
+              "shortDescription": {
+                "text": "Three or more React/Preact components across two or more files declare an identical prop-name set (a missing shared Props type)"
+              },
+              "fullDescription": {
+                "text": "Three or more React or Preact components across at least two files that declare the exact same set of prop names after excluding common DOM and passthrough props (`className`, `style`, `id`, `children`, `key`, `ref`, standard event handlers, and `data-*` or `aria-*` prefixes), with at least four remaining props. Comparison checks prop names only, not TypeScript types. Each participating component gets a finding listing the shared `shape`, `group_size`, and sibling components in `sharing_components`, pointing to a candidate shared `Props` type or base component. Opt-in (defaults to `off`): enable with `duplicate-prop-shape: \"warn\"` in `rules`. Components with rest or spread props or `forwardRef` or `memo` over an imported interface are skipped because their full prop list is not statically visible. Matching is exact: a four-prop group and a five-prop superset stay separate so each group maps cleanly to one shared type. Runs only when the project depends on `react`, `react-dom`, `next`, or `preact`."
+              },
+              "helpUri": "https://fallow.tools/docs/rules/duplicate-prop-shape/",
+              "defaultConfiguration": {
+                "level": "none"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "fallow/unused-dependency",
+          "level": "error",
+          "message": {
+            "text": "Package 'lodash' is in dependencies but never imported"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "packages/ui/package.json"
+                },
+                "region": {
+                  "startLine": 5,
+                  "startColumn": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "tools.fallow.fingerprint/v1": "2a599e853cb46aec",
+            "primaryLocationLineHash/v1": "2a599e853cb46aec"
+          }
+        }
+      ]
+    }
+  ]
+}
