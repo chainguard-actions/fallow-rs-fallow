@@ -32,6 +32,7 @@ Hardened by [Chainguard](https://www.chainguard.dev) from the upstream action at
 | v4.0.1 | [`v4.0.1`](https://github.com/chainguard-actions/fallow-rs-fallow/tree/v4.0.1) | [`e36b983`](https://github.com/fallow-rs/fallow/commit/e36b983adf074a1382fb1041fa1a40068986a69d) | [`HARDENING.md`](https://github.com/chainguard-actions/fallow-rs-fallow/blob/v4.0.1/HARDENING.md) |
 | v4.1.0 | [`v4.1.0`](https://github.com/chainguard-actions/fallow-rs-fallow/tree/v4.1.0) | [`79cb25b`](https://github.com/fallow-rs/fallow/commit/79cb25b6b597cb95599d61d7afc10c332c29ffbb) | [`HARDENING.md`](https://github.com/chainguard-actions/fallow-rs-fallow/blob/v4.1.0/HARDENING.md) |
 | v4.2.0 | [`v4.2.0`](https://github.com/chainguard-actions/fallow-rs-fallow/tree/v4.2.0) | [`8de18b3`](https://github.com/fallow-rs/fallow/commit/8de18b3d03d81f3d6548ffd01fa26d5e7138d09d) | [`HARDENING.md`](https://github.com/chainguard-actions/fallow-rs-fallow/blob/v4.2.0/HARDENING.md) |
+| v4.3.0 | [`v4.3.0`](https://github.com/chainguard-actions/fallow-rs-fallow/tree/v4.3.0) | [`2333a95`](https://github.com/fallow-rs/fallow/commit/2333a95ebbbe30afa69d7f91d8dd64cced1ff7d6) | [`HARDENING.md`](https://github.com/chainguard-actions/fallow-rs-fallow/blob/v4.3.0/HARDENING.md) |
 
 ## Privacy
 
