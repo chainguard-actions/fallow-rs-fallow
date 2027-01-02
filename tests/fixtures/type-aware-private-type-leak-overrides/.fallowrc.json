@@ -1,0 +1,13 @@
+{
+  "rules": {
+    "private-type-leak": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["src/ui/**"],
+      "rules": {
+        "private-type-leak": "off"
+      }
+    }
+  ]
+}

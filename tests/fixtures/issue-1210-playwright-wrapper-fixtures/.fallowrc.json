@@ -1,0 +1,7 @@
+{
+  "entry": ["tests/**/*.test.ts"],
+  "rules": {
+    "unused-class-member": "error"
+  },
+  "ignoreDecorators": ["@step"]
+}

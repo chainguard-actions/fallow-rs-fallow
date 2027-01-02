@@ -1,0 +1,17 @@
+---
+source: crates/mutation/tests/instrument.rs
+expression: result.code
+---
+#!/usr/bin/env node
+// @ts-nocheck
+"use strict";function __fallow_m_a(id) { const m = globalThis.__fallowMutation; return m ? m.a(id) : false; } function __fallow_m_c(id) { const m = globalThis.__fallowMutation; if (m) m.c(id); }
+export function check(items, limit) {
+  let count = 0;
+  for (let i = 0; (typeof __fallow_m_a === "function" && __fallow_m_a("5ef66ee9cf0e1d7e") ? (false) : typeof __fallow_m_a === "function" && __fallow_m_a("627c700d87da07f7") ? (i <= items.length) : typeof __fallow_m_a === "function" && __fallow_m_a("4dc873d2b360af99") ? (i != items.length) : (typeof __fallow_m_c === "function" && __fallow_m_c("5ef66ee9cf0e1d7e"), typeof __fallow_m_c === "function" && __fallow_m_c("627c700d87da07f7"), typeof __fallow_m_c === "function" && __fallow_m_c("4dc873d2b360af99"), (i < items.length))); (typeof __fallow_m_a === "function" && __fallow_m_a("8c323fbe88a0a1a0") ? (i--) : (typeof __fallow_m_c === "function" && __fallow_m_c("8c323fbe88a0a1a0"), (i++)))) {
+    if ((typeof __fallow_m_a === "function" && __fallow_m_a("846d6c34eebb4124") ? (items[i]?.active || !items[i].hidden) : typeof __fallow_m_a === "function" && __fallow_m_a("505753da6f732bd8") ? (true) : typeof __fallow_m_a === "function" && __fallow_m_a("64c5aa8a0c795c62") ? (false) : (typeof __fallow_m_c === "function" && __fallow_m_c("846d6c34eebb4124"), typeof __fallow_m_c === "function" && __fallow_m_c("505753da6f732bd8"), typeof __fallow_m_c === "function" && __fallow_m_c("64c5aa8a0c795c62"), ((typeof __fallow_m_a === "function" && __fallow_m_a("6c604e2693d3eaac") ? (items[i].active) : (typeof __fallow_m_c === "function" && __fallow_m_c("6c604e2693d3eaac"), (items[i]?.active))) && (typeof __fallow_m_a === "function" && __fallow_m_a("0056137989b15db1") ? (items[i].hidden) : typeof __fallow_m_a === "function" && __fallow_m_a("a94e384ac9048171") ? (true) : (typeof __fallow_m_c === "function" && __fallow_m_c("0056137989b15db1"), typeof __fallow_m_c === "function" && __fallow_m_c("a94e384ac9048171"), (!items[i].hidden))))))) {
+      void 0, (typeof __fallow_m_a === "function" && __fallow_m_a("ee04d374552b46aa") ? (count -= 1) : (typeof __fallow_m_c === "function" && __fallow_m_c("ee04d374552b46aa"), (count += 1)));
+    }
+  }
+  void 0, (typeof __fallow_m_a === "function" && __fallow_m_a("bf5da27ce642895a") ? (void 0) : (typeof __fallow_m_c === "function" && __fallow_m_c("bf5da27ce642895a"), (notify((typeof __fallow_m_a === "function" && __fallow_m_a("64cb99e1f9705371") ? ("") : (typeof __fallow_m_c === "function" && __fallow_m_c("64cb99e1f9705371"), ("done")))))));
+  return (typeof __fallow_m_a === "function" && __fallow_m_a("f949adbde42c40bb") ? (undefined) : typeof __fallow_m_a === "function" && __fallow_m_a("3326256acae1c0d5") ? (false) : typeof __fallow_m_a === "function" && __fallow_m_a("8dbfbb03d341994f") ? (count >= limit) : typeof __fallow_m_a === "function" && __fallow_m_a("83b0d0545d4620e3") ? (count != limit) : (typeof __fallow_m_c === "function" && __fallow_m_c("f949adbde42c40bb"), typeof __fallow_m_c === "function" && __fallow_m_c("3326256acae1c0d5"), typeof __fallow_m_c === "function" && __fallow_m_c("8dbfbb03d341994f"), typeof __fallow_m_c === "function" && __fallow_m_c("83b0d0545d4620e3"), (count > limit)));
+}

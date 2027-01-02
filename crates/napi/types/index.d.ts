@@ -1,0 +1,293 @@
+import type { ArchitectureGroupedOutput, ArchitectureGroupedOutputSummary, CheckGroupedOutput, CheckGroupedOutputSummary, AuditOutput, AuditOutputSummary, CombinedOutput, CombinedOutputSummary, FallowOutput, ImpactClosureTrace, ProjectReport } from "./output-contract";
+export type { ProjectReport, SimilarCodeAction, SimilarCodeDiagnostic, SimilarCodeGeneration, SimilarCodeSkip } from "./output-contract";
+
+export interface AnalysisOptions {
+  root?: string;
+  configPath?: string;
+  allowRemoteExtends?: boolean;
+  /** Execution policy for JavaScript and TypeScript code configs. Defaults to `"deny"`. */
+  codeConfig?: "allow" | "deny";
+  noCache?: boolean;
+  threads?: number;
+  diffFile?: string;
+  production?: boolean;
+  changedSince?: string;
+  workspace?: string[];
+  changedWorkspaces?: string;
+  explain?: boolean;
+}
+
+export interface TypeAwareAnalysisOptions extends AnalysisOptions {
+  typeAware?: TypeAwareOptions;
+}
+
+export interface TypeAwareOptions {
+  /**
+   * Set false to disable type-aware analysis for this call. When omitted,
+   * Fallow reads the project configuration and FALLOW_TYPE_AWARE.
+   */
+  enabled?: boolean;
+  projects?: string[];
+  require?: 'best-effort' | 'complete';
+}
+
+export interface ReportOptions {
+  /** Return counts without individual findings, as with CLI --summary. */
+  summary?: boolean;
+  baseline?: string;
+  groupBy?: "directory" | "owner" | "package" | "section";
+  /** Enforce default findings gates. Defaults to true. */
+  findingsGate?: boolean;
+  /** Promote warnings and fail on clone groups. Defaults to false. */
+  failOnFindings?: boolean;
+  reportOnly?: boolean;
+  explainSkipped?: boolean;
+}
+
+export interface DeadCodeOptions extends TypeAwareAnalysisOptions, ReportOptions {
+  failOnRegression?: boolean;
+  regressionBaseline?: string;
+  tolerance?: string;
+  /** Ignore the per-package refs of `workspaces.changedSince` for this call. */
+  noPackageBaselines?: boolean;
+  /** Ignore the `baselines` config section for this call, as `--no-baseline` does. */
+  noBaseline?: boolean;
+  /** Report only these rule codes or groups, for example ["unused-file", "unused-deps"]. An empty list selects none. */
+  onlyRules?: string[];
+  /** Exclude rule codes or groups from the default report. Do not combine with onlyRules. */
+  skipRules?: string[];
+  /** Limit results to these files. Directories do not match. */
+  files?: string[];
+  includeEntryExports?: boolean;
+  showCascade?: boolean;
+  findingIds?: string[];
+}
+
+export interface ArchitectureOptions extends AnalysisOptions, ReportOptions {
+  /** Ignore the per-package refs of `workspaces.changedSince` for this call. */
+  noPackageBaselines?: boolean;
+  /** Ignore the `baselines` config section for this call, as `--no-baseline` does. */
+  noBaseline?: boolean;
+  /** Use report codes or groups such as cycles and boundaries. */
+  onlyRules?: string[];
+  skipRules?: string[];
+  /** Limit results to these files. Directories do not match. */
+  files?: string[];
+}
+
+export type DuplicationMode = 'exact' | 'structural' | 'loose';
+
+export interface DuplicationOptions extends AnalysisOptions, ReportOptions {
+  /** Select duplication rules or groups, such as ["code-duplication"] or ["suppressions"]. An empty list selects none. */
+  onlyRules?: string[];
+  /** Exclude duplication rules or groups. Do not combine with onlyRules. */
+  skipRules?: string[];
+  /** Ignore the per-package refs of `workspaces.changedSince` for this call. */
+  noPackageBaselines?: boolean;
+  /** Ignore the `baselines` config section for this call, as `--no-baseline` does. */
+  noBaseline?: boolean;
+  mode?: DuplicationMode;
+  near?: boolean;
+  minTokens?: number;
+  minOccurrences?: number;
+  minLines?: number;
+  threshold?: number;
+  skipLocal?: boolean;
+  /**
+   * Omit clone instances whose path is a symlink or lies under a symlinked
+   * directory. Omit it to use the project config.
+   */
+  ignoreSymlinks?: boolean;
+  crossLanguage?: boolean;
+  ignoreImports?: boolean;
+  testProfile?: "standard" | "report-only";
+  top?: number;
+}
+
+export interface SimilarCodeOptions extends Omit<AnalysisOptions, "production" | "explain"> {
+  /** Cosine candidate cutoff from 0 through 1, not a probability. */
+  threshold?: number;
+  minLines?: number;
+  top?: number;
+  /** Limit results to these files. Directories do not match. */
+  files?: string[];
+}
+
+export interface FeatureFlagsOptions extends Omit<AnalysisOptions, "diffFile"> {
+  /** Return counts without individual findings, as with CLI --summary. */
+  summary?: boolean;
+  reportOnly?: boolean;
+  top?: number;
+}
+
+export type ComplexitySort = 'cyclomatic' | 'cognitive' | 'lines' | 'severity';
+export type OwnershipEmailMode = 'raw' | 'handle' | 'anonymized';
+export type TargetEffort = 'low' | 'medium' | 'high';
+
+export interface ComplexityOptions extends TypeAwareAnalysisOptions, ReportOptions {
+  /** Report only these health rule codes or groups. An empty list selects no findings. */
+  onlyRules?: string[];
+  /** Exclude health rule codes or groups. Do not combine with onlyRules. */
+  skipRules?: string[];
+  /** Ignore the `baselines` config section for this call, as `--no-baseline` does. */
+  noBaseline?: boolean;
+  minScore?: number;
+  minSeverity?: "moderate" | "high" | "critical";
+  churnFile?: string;
+  trendFrom?: string;
+  trend?: boolean;
+  shallowDirectories?: boolean;
+  typeCoupling?: boolean;
+  /** Keep only these groups of a groupBy run. Requires groupBy. */
+  group?: string;
+  maxCyclomatic?: number;
+  maxCognitive?: number;
+  maxCrap?: number;
+  maxFileLines?: number;
+  top?: number;
+  sort?: ComplexitySort;
+  complexityBreakdown?: boolean;
+  complexity?: boolean;
+  fileScores?: boolean;
+  coverageGaps?: boolean;
+  hotspots?: boolean;
+  ownership?: boolean;
+  ownershipEmails?: OwnershipEmailMode;
+  targets?: boolean;
+  css?: boolean;
+  cssDeep?: boolean;
+  effort?: TargetEffort;
+  score?: boolean;
+  since?: string;
+  minCommits?: number;
+  coverage?: string;
+  coverageRoot?: string;
+}
+
+export type AnalysisName = "dead-code" | "architecture" | "duplication" | "health";
+export interface CombinedOptions extends TypeAwareAnalysisOptions {
+  /** Return counts without individual findings, as with CLI --summary. */
+  summary?: boolean;
+  /** Enforce default findings gates. Defaults to true. */
+  findingsGate?: boolean;
+  /** Promote warnings and fail on clone groups. Defaults to false. */
+  failOnFindings?: boolean;
+  reportOnly?: boolean;
+  onlyAnalyses?: AnalysisName[];
+  skipAnalyses?: AnalysisName[];
+  includeEntryExports?: boolean;
+  showCascade?: boolean;
+  noPackageBaselines?: boolean;
+  noBaseline?: boolean;
+}
+
+export interface AuditOptions extends TypeAwareAnalysisOptions {
+  /** Return counts without individual findings, as with CLI --summary. */
+  summary?: boolean;
+  kind?: "report" | "brief";
+  groupBy?: ReportOptions["groupBy"];
+  explainSkipped?: boolean;
+  deadCodeBaseline?: string;
+  duplicationBaseline?: string;
+  healthBaseline?: string;
+  /** Enforce default findings gates. Defaults to true. */
+  findingsGate?: boolean;
+  /** Fail on counted warnings. Defaults to audit.failOnFindings from the config. */
+  failOnFindings?: boolean;
+  reportOnly?: boolean;
+  base?: string;
+  /** Run only these analyses. `dead-code` also selects the architecture report. A brief reviews each analysis and rejects a selection. */
+  onlyAnalyses?: AnalysisName[];
+  /** Omit these analyses. `dead-code` also skips the architecture report. A brief reviews each analysis and rejects a selection. */
+  skipAnalyses?: AnalysisName[];
+  gate?: "new-only" | "all";
+  worsened?: "warn" | "error" | "off";
+  gateTestFiles?: boolean;
+  css?: boolean;
+  cssDeep?: boolean;
+  maxCrap?: number;
+  coverage?: string;
+  coverageRoot?: string;
+  noBaseline?: boolean;
+}
+
+export interface FallowError extends Error {
+  name: "FallowError";
+  code: string;
+  exitCode: number;
+  context?: string;
+  help?: string;
+}
+
+type Report<K extends FallowOutput["kind"]> = Extract<FallowOutput, {kind: K}>;
+export type SimilarCodeReport = Report<"similar-code">;
+export type AnalyzeOptions =
+  | (CombinedOptions & { kind?: "combined" })
+  | (DeadCodeOptions & { kind: "dead-code" })
+  | (ArchitectureOptions & { kind: "architecture" })
+  | (DuplicationOptions & { kind: "duplication" })
+  | (ComplexityOptions & { kind: "health" })
+  | (FeatureFlagsOptions & { kind: "flags" });
+type DetailFields = { findings: unknown } | { feature_flags: unknown } | { triage: unknown };
+type AnalysisReport<K extends FallowOutput["kind"], S extends boolean> =
+  S extends true ? Exclude<Report<K>, DetailFields> : Extract<Report<K>, DetailFields>;
+type AuditReport<S extends boolean> =
+  (S extends true ? AuditOutputSummary : AuditOutput) & { kind: "audit" };
+type CombinedReport<S extends boolean> =
+  (S extends true ? CombinedOutputSummary : CombinedOutput) & { kind: "combined" };
+export function analyze<S extends boolean = false>(options?: CombinedOptions & { kind?: "combined"; summary?: S }): Promise<CombinedReport<S>>;
+export function analyze<S extends boolean = false>(options: DeadCodeOptions & { kind: "dead-code"; groupBy: NonNullable<ReportOptions["groupBy"]>; summary?: S }): Promise<(S extends true ? CheckGroupedOutputSummary : CheckGroupedOutput) & { kind: "dead-code-grouped" }>;
+export function analyze<S extends boolean = false>(options: ArchitectureOptions & { kind: "architecture"; groupBy: NonNullable<ReportOptions["groupBy"]>; summary?: S }): Promise<(S extends true ? ArchitectureGroupedOutputSummary : ArchitectureGroupedOutput) & { kind: "architecture-grouped" }>;
+export function analyze<S extends boolean = false>(options: DeadCodeOptions & { kind: "dead-code"; summary?: S }): Promise<AnalysisReport<"dead-code", S>>;
+export function analyze<S extends boolean = false>(options: ArchitectureOptions & { kind: "architecture"; summary?: S }): Promise<AnalysisReport<"architecture", S>>;
+export function analyze<S extends boolean = false>(options: DuplicationOptions & { kind: "duplication"; summary?: S }): Promise<AnalysisReport<"duplication", S>>;
+export function analyze<S extends boolean = false>(options: ComplexityOptions & { kind: "health"; summary?: S }): Promise<AnalysisReport<"health", S>>;
+export function analyze<S extends boolean = false>(options: FeatureFlagsOptions & { kind: "flags"; summary?: S }): Promise<AnalysisReport<"feature-flags", S>>;
+export function analyze(options: AnalyzeOptions): Promise<Report<"combined"|"dead-code"|"dead-code-grouped"|"architecture"|"architecture-grouped"|"duplication"|"health"|"feature-flags">>;
+export function audit<S extends boolean = false>(options: AuditOptions & { kind: "brief"; summary?: S }): Promise<AnalysisReport<"audit-brief", S>>;
+export function audit<S extends boolean = false>(options?: AuditOptions & { kind?: "report"; summary?: S }): Promise<AuditReport<S>>;
+export function audit(options: AuditOptions): Promise<Report<"audit" | "audit-brief">>;
+
+export interface GuardOptions extends ReportInput {
+  files: string[];
+}
+
+/** A copy of `T` without named interfaces, so that `Record<string, string>` accepts its objects. */
+type Plain<T> = T extends object ? { [K in keyof T]: Plain<T[K]> } : T;
+export interface GuardReport extends Plain<Report<"guard">> {}
+
+export interface InspectOptions extends ReportInput, Pick<TypeAwareAnalysisOptions, "production" | "workspace" | "typeAware"> {
+  target: { type: "file"; file: string } | { type: "symbol"; file: string; exportName: string };
+  symbolChain?: boolean;
+  includeChurn?: boolean;
+}
+
+export function guard(options: GuardOptions): Promise<GuardReport>;
+export function inspect(options: InspectOptions): Promise<Report<"inspect-target">>;
+export function similarCode(options?: SimilarCodeOptions): Promise<SimilarCodeReport>;
+
+type ReportInput = Pick<AnalysisOptions, "root" | "configPath" | "allowRemoteExtends" | "codeConfig" | "noCache" | "threads">;
+
+export interface SecurityOptions extends ReportInput, Pick<AnalysisOptions, "diffFile" | "changedSince" | "workspace" | "changedWorkspaces" | "explain">, Pick<ReportOptions, "findingsGate" | "failOnFindings" | "reportOnly"> {
+  files?: string[];
+  onlyRules?: string[];
+  skipRules?: string[];
+  candidates?: boolean;
+  surface?: boolean;
+  gate?: "new" | "newly-reachable";
+  /** Return counts and gate outcomes without individual findings. */
+  summary?: boolean;
+}
+
+export interface ProjectOptions extends ReportInput, Pick<AnalysisOptions, "production"> {
+  /** Omit to include files, entry points, plugins, and workspace information. */
+  sections?: ("files" | "entry_points" | "plugins" | "boundaries")[];
+}
+
+export interface ImpactClosureOptions extends ReportInput, Pick<AnalysisOptions, "production"> {
+  file: string;
+}
+
+export function security<S extends boolean = false>(options?: SecurityOptions & { summary?: S }): Promise<AnalysisReport<"security", S>>;
+export function project(options?: ProjectOptions): Promise<ProjectReport>;
+export function impactClosure(options: ImpactClosureOptions): Promise<ImpactClosureTrace & { kind: "trace" }>;

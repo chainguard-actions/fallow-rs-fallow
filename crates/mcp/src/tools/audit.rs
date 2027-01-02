@@ -1,0 +1,1009 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use crate::params::AuditParams;
+
+use fallow_config::{AuditGate, AuditWorsened, CommandKind, PlannedAnalysis};
+use fallow_engine::programmatic::run::EnvSnapshot;
+use fallow_engine::programmatic::{AnalysisOptions, AnalysisSelection, GateOptions};
+use fallow_engine::programmatic::{
+    AuditOptions, CoverageInputs, run_audit as run_audit_api, serialize_audit_programmatic_json,
+};
+use fallow_output::ProgrammaticError;
+use rmcp::ErrorData as McpError;
+use rmcp::model::{CallToolResult, ContentBlock};
+
+use super::{
+    api_runtime::{
+        call_cancellation, filled, non_empty_path, non_empty_string, resolve_typed_coverage_inputs,
+        run_api_blocking, shared_params, typed_tool_result, typed_type_aware,
+        workspace_patterns_from_param,
+    },
+    run_inputs::{ToolProduction, TypedTool, typed_call},
+    validation_error_body,
+};
+
+pub async fn run_brief(params: AuditParams) -> Result<CallToolResult, McpError> {
+    super::embedded::call("audit", params, None, brief_report).await
+}
+
+pub(super) fn brief_report(
+    params: &AuditParams,
+    token: super::embedded::Token,
+) -> super::embedded::Report {
+    let mut options = audit_options_from_params(params, token, EnvSnapshot::capture())
+        .map_err(super::embedded::invalid)?;
+    options.analysis.semantic_refinement = Some(fallow_type_aware::refine_audit);
+    fallow_engine::programmatic::run_audit_brief(with_resolved_coverage(options, None)?)
+}
+
+pub async fn run_audit(params: AuditParams) -> Result<CallToolResult, McpError> {
+    let cancellation = call_cancellation();
+    let options = match audit_options_from_params(
+        &params,
+        Some(Arc::clone(&cancellation)),
+        EnvSnapshot::capture(),
+    ) {
+        Ok(options) => options,
+        Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+    };
+    let result = run_api_blocking("audit", cancellation, move || {
+        audit_typed_value(options, None)
+    })
+    .await?;
+    Ok(typed_tool_result("audit", result))
+}
+
+/// The typed route's blocking body: resolve the coverage inputs with the CLI's
+/// precedence (#2368), run the audit, and serialize it. `env` supplies the
+/// environment coverage layer, with `None` reading the process environment as
+/// [`run_audit`] does. Production and the precedence tests both call this, so
+/// the tests hold the shipping code rather than a parallel copy of it.
+pub(super) fn audit_typed_value(
+    options: AuditOptions,
+    env: Option<CoverageInputs>,
+) -> Result<serde_json::Value, ProgrammaticError> {
+    let options = with_resolved_coverage(options, env)?;
+    run_audit_api(&options).and_then(serialize_audit_programmatic_json)
+}
+
+/// Run the same parameter mapping as [`run_audit`] in a synchronous test.
+#[cfg(test)]
+fn run_audit_api_value(params: &AuditParams) -> Result<Option<serde_json::Value>, String> {
+    run_audit_api_value_with_env(params, None)
+}
+
+/// [`run_audit_api_value`] with the environment coverage layer injected, so
+/// the precedence can be exercised without mutating the process environment.
+#[cfg(test)]
+fn run_audit_api_value_with_env(
+    params: &AuditParams,
+    env: Option<CoverageInputs>,
+) -> Result<Option<serde_json::Value>, String> {
+    let options = audit_options_from_params(params, None, EnvSnapshot::capture())?;
+    fallow_engine::thread_pool::in_audit_pool(|| {
+        super::api_runtime::typed_api_value(audit_typed_value(options, env))
+    })
+}
+
+/// Fill the typed route's coverage inputs from the explicit parameters, the
+/// environment, and the project config with the CLI's precedence (#2368).
+fn with_resolved_coverage(
+    mut options: AuditOptions,
+    env: Option<CoverageInputs>,
+) -> Result<AuditOptions, ProgrammaticError> {
+    let explicit = CoverageInputs {
+        coverage: options.coverage.take(),
+        coverage_root: options.coverage_root.take(),
+    };
+    let resolved =
+        resolve_typed_coverage_inputs(&options.analysis, explicit, env, "audit.coverageRoot")?;
+    options.coverage = resolved.coverage;
+    options.coverage_root = resolved.coverage_root;
+    Ok(options)
+}
+
+/// A baseline needs its analysis. Architecture uses the dead-code baseline.
+fn audit_gates(params: &AuditParams) -> Result<GateOptions, String> {
+    let mut gates = GateOptions::report(
+        params.group_by.as_deref(),
+        params.explain_skipped.unwrap_or(false),
+    )
+    .map_err(super::validation_error_body)?;
+    params.findings.apply(&mut gates);
+    gates.baselines.dead_code = non_empty_path(params.dead_code_baseline.as_deref());
+    gates.baselines.duplication = non_empty_path(params.duplication_baseline.as_deref());
+    // Health baselines always use identity matching.
+    let (None | Some(crate::params::BaselineModeParam::Identity)) = params.health_baseline_mode;
+    gates.baselines.health = non_empty_path(params.health_baseline.as_deref());
+    let (only, skip) = fallow_types::mcp_manifest::analysis_selection(
+        params.only_analyses.as_deref(),
+        params.skip_analyses.as_deref(),
+        true,
+    )
+    .map_err(validation_error_body)?;
+    let selection = AnalysisSelection::from_lists(CommandKind::Audit, &only, &skip);
+    for (pass, param, baseline) in [
+        (
+            PlannedAnalysis::DeadCode,
+            "dead_code_baseline",
+            params.dead_code_baseline.as_deref(),
+        ),
+        (
+            PlannedAnalysis::Health,
+            "health_baseline",
+            params.health_baseline.as_deref(),
+        ),
+        (
+            PlannedAnalysis::Duplication,
+            "duplication_baseline",
+            params.duplication_baseline.as_deref(),
+        ),
+    ] {
+        let excluded = selection.skip.contains(&pass)
+            || (!selection.only.is_empty() && !selection.only.contains(&pass));
+        if excluded && filled(baseline) {
+            return Err(validation_error_body(format!(
+                "{param} has no effect. The analysis is outside only_analyses or in skip_analyses."
+            )));
+        }
+    }
+    gates.only_analyses = only;
+    gates.skip_analyses = skip;
+    Ok(gates)
+}
+
+/// Build the typed audit options. A stop through `cancellation` is safe for
+/// the base-ref worktree: `TemporaryBaseWorktree` is not registered with Git
+/// during the run and removes its directory on drop, also when the run
+/// returns early with the cancellation error.
+pub(super) fn audit_options_from_params(
+    params: &AuditParams,
+    cancellation: Option<Arc<AtomicBool>>,
+    env: EnvSnapshot,
+) -> Result<AuditOptions, String> {
+    let gate = audit_gate_from_param(params.gate.as_deref())?;
+    let worsened = audit_worsened_from_param(params.worsened.as_deref())?;
+    let production = ToolProduction {
+        production: params.production,
+        dead_code: params.production_dead_code,
+        health: params.production_health,
+        duplication: params.production_duplication,
+    };
+    let gates = audit_gates(params)?;
+    let call = typed_call(
+        TypedTool::Audit,
+        shared_params!(params),
+        production,
+        env,
+        cancellation,
+    );
+    let audit = production.audit();
+    Ok(AuditOptions {
+        analysis: AnalysisOptions {
+            semantic_refinement: if gates.includes_health() {
+                Some(fallow_type_aware::refine_audit)
+            } else {
+                call.analysis.semantic_refinement
+            },
+            gates,
+            workspace: workspace_patterns_from_param(params.workspace.as_deref()),
+            explain: true,
+            type_aware_require_explicit: params.type_aware_require.is_some(),
+            type_aware: typed_type_aware(
+                params.type_aware,
+                params.type_aware_projects.as_deref(),
+                params.type_aware_require,
+            ),
+            no_baseline: params.no_baseline.unwrap_or(false),
+            ..call.analysis
+        },
+        base: non_empty_string(params.base.as_deref()),
+        production: audit.production,
+        production_dead_code: audit.dead_code,
+        production_health: audit.health,
+        production_duplication: audit.duplication,
+        dead_code: None,
+        health: None,
+        duplication: None,
+        css: params.css,
+        css_deep: params.css_deep,
+        gate,
+        worsened,
+        fail_on_findings: params.findings.fail_on_findings,
+        gate_test_files: params.gate_test_files,
+        max_crap: super::max_crap_from_param(params.max_crap)?,
+        coverage: non_empty_path(params.coverage.as_deref()),
+        coverage_root: non_empty_path(params.coverage_root.as_deref()),
+        include_entry_exports: params.include_entry_exports.unwrap_or(false),
+        show_cascade: params.show_cascade.unwrap_or(false),
+        runtime_coverage: non_empty_path(params.runtime_coverage.as_deref()),
+        min_invocations_hot: params.min_invocations_hot.unwrap_or(100),
+    })
+}
+
+/// An absent `gate` stays `None`, so the typed route defers to `audit.gate`
+/// in config, as `fallow audit` without `--gate` does.
+fn audit_gate_from_param(value: Option<&str>) -> Result<Option<AuditGate>, String> {
+    value
+        .map(|gate| match gate {
+            "new-only" => Ok(AuditGate::NewOnly),
+            "all" => Ok(AuditGate::All),
+            other => Err(validation_error_body(format!(
+                "Invalid gate '{other}'. Valid values: new-only, all"
+            ))),
+        })
+        .transpose()
+}
+
+/// An absent `worsened` stays `None`, so the typed route defers to
+/// `audit.worsened` in config, as `fallow audit` without `--worsened` does.
+fn audit_worsened_from_param(value: Option<&str>) -> Result<Option<AuditWorsened>, String> {
+    value
+        .map(|worsened| match worsened {
+            "warn" => Ok(AuditWorsened::Warn),
+            "error" => Ok(AuditWorsened::Error),
+            "off" => Ok(AuditWorsened::Off),
+            other => Err(validation_error_body(format!(
+                "Invalid worsened '{other}'. Valid values: warn, error, off"
+            ))),
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::ContentBlock;
+
+    use super::super::base_root_fixture::{git, git_capture};
+    use super::super::coverage_fixture::{COVERAGE_ROOT, CoverageFixture, branchy_finding};
+    use super::*;
+
+    /// The CLI has no flag that turns one analysis off, so `false` is not set.
+    #[test]
+    fn a_false_analysis_production_parameter_counts_as_not_set() {
+        let params = AuditParams {
+            production: Some(true),
+            production_dead_code: Some(false),
+            production_health: Some(true),
+            ..AuditParams::default()
+        };
+        let options =
+            audit_options_from_params(&params, None, EnvSnapshot::none()).expect("audit options");
+        assert!(options.production);
+        assert_eq!(options.analysis.production_override, Some(true));
+        assert_eq!(options.production_dead_code, None);
+        assert_eq!(options.production_health, Some(true));
+        assert_eq!(options.production_duplication, None);
+    }
+
+    /// #2699: called without a `base` on a repository that has remote-tracking
+    /// refs, the typed route must auto-detect the base and return a verdict.
+    /// The route fails before analysis when the auto-detected ref reaches the
+    /// diff with the line ending that git printed.
+    #[test]
+    fn typed_route_auto_detects_the_base_without_a_base_parameter() {
+        let fixture = CoverageFixture::new(false);
+        let root = std::path::PathBuf::from(fixture.root_string());
+        let first_commit = git_capture(&root, &["rev-parse", "HEAD~1"]);
+        git_capture(
+            &root,
+            &["update-ref", "refs/remotes/origin/main", &first_commit],
+        );
+        git_capture(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let value = run_audit_api_value(&AuditParams {
+            root: Some(fixture.root_string()),
+            gate: Some("all".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("typed route result")
+        .expect("typed route");
+
+        assert_eq!(value["base_ref"], first_commit, "{value}");
+        assert_eq!(
+            value["base_description"], "merge-base with origin/main",
+            "{value}"
+        );
+        assert!(value["verdict"].is_string(), "{value}");
+    }
+
+    /// #2699: a `root` pointing at a package added on the branch has no
+    /// counterpart in the base commit. The typed route must audit it and
+    /// attribute everything under it as introduced, as `fallow audit` does on
+    /// the same repository and root, instead of refusing the call over a root
+    /// the caller spelled correctly.
+    #[test]
+    fn typed_route_audits_a_root_added_on_the_branch() {
+        let project = super::super::base_root_fixture::new_package_repo();
+        let root = project
+            .path()
+            .join(super::super::base_root_fixture::NEW_PACKAGE);
+
+        let value = run_audit_api_value(&AuditParams {
+            root: Some(root.display().to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("typed route result")
+        .expect("typed route");
+
+        assert_eq!(value["kind"], "audit", "{value}");
+        assert_eq!(value["attribution"]["gate"], "new-only", "{value}");
+        assert_eq!(value["attribution"]["dead_code_introduced"], 1, "{value}");
+        assert_eq!(
+            value["dead_code"]["findings"][0]["details"]["introduced"],
+            true
+        );
+        assert_eq!(value["verdict"], "warn", "{value}");
+    }
+
+    #[test]
+    fn default_audit_uses_programmatic_api_route_and_defers_the_gate() {
+        let params = AuditParams::default();
+        let options = audit_options_from_params(&params, None, EnvSnapshot::capture())
+            .expect("audit options");
+        assert_eq!(options.gate, None);
+    }
+
+    /// #2368: the typed route honors `health.coverage` / `health.coverageRoot`
+    /// as the CLI does, so config-only coverage yields the same
+    /// verdict and attribution as the explicit parameters. The config path is
+    /// passed explicitly and the coverage path is project-relative, which the
+    /// MCP process (whose cwd is not the project) must resolve against `root`.
+    #[test]
+    fn typed_route_config_only_coverage_matches_explicit_parameters() {
+        let fixture = CoverageFixture::new(true);
+        let config = fixture.write_health_config(&CoverageFixture::config_health_section());
+        let params = || AuditParams {
+            root: Some(fixture.root_string()),
+            config: Some(config.display().to_string()),
+            base: Some("HEAD~1".to_string()),
+            max_crap: Some(10.0),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        };
+
+        let from_config = run_audit_api_value_with_env(&params(), Some(CoverageInputs::default()))
+            .expect("config-only typed route result")
+            .expect("typed route");
+        assert_eq!(from_config["verdict"], "pass", "{from_config}");
+
+        let explicit = run_audit_api_value_with_env(
+            &AuditParams {
+                coverage: Some(fixture.coverage_path().display().to_string()),
+                coverage_root: Some(COVERAGE_ROOT.to_string()),
+                ..params()
+            },
+            Some(CoverageInputs::default()),
+        )
+        .expect("explicit typed route result")
+        .expect("typed route");
+        assert_eq!(explicit["verdict"], "pass", "{explicit}");
+        assert_eq!(
+            from_config["health"]["findings"],
+            explicit["health"]["findings"]
+        );
+        assert_eq!(from_config["attribution"], explicit["attribution"]);
+    }
+
+    /// #2368: a discovered `.fallowrc.json` feeds the typed route too, and the
+    /// finding it produces is scored from the map (`coverage_source` istanbul)
+    /// rather than the reachability estimate.
+    #[test]
+    fn typed_route_discovered_config_coverage_reports_istanbul_source() {
+        let fixture = CoverageFixture::new(false);
+        fixture.write_health_config(&CoverageFixture::config_health_section());
+
+        let json =
+            run_audit_api_value_with_env(&gated_params(&fixture), Some(CoverageInputs::default()))
+                .expect("typed route result")
+                .expect("typed route");
+
+        assert_eq!(json["verdict"], "warn", "{json}");
+        let branchy = branchy_finding(&json["health"]["findings"]).expect("branchy above max_crap");
+        assert_eq!(branchy["coverage_source"], "istanbul", "{branchy}");
+    }
+
+    /// #2368 precedence: the `coverage` parameter beats `FALLOW_COVERAGE`,
+    /// which beats `health.coverage`, and each input resolves independently
+    /// (an env map pairs with the config root, an env root with the config
+    /// map). The losing layer points at a map recorded for a different file
+    /// or under the wrong prefix, so only the winning layer lets `branchy`
+    /// score below `max_crap`.
+    #[test]
+    fn typed_route_parameter_beats_env_beats_config_coverage() {
+        let fixture = CoverageFixture::new(true);
+        fixture.write_stale_coverage("artifacts/stale.json");
+        let verdict = |params: &AuditParams, env: CoverageInputs| {
+            let json = run_audit_api_value_with_env(params, Some(env))
+                .expect("typed route result")
+                .expect("typed route");
+            json["verdict"].as_str().map(str::to_string)
+        };
+
+        fixture.write_health_config(
+            r#"{"coverage":"artifacts/stale.json","coverageRoot":"/ci/workspace"}"#,
+        );
+        assert_eq!(
+            verdict(&gated_params(&fixture), CoverageInputs::default()).as_deref(),
+            Some("warn"),
+            "a stale config map falls back to the estimate"
+        );
+        let env_map = CoverageInputs {
+            coverage: Some(fixture.coverage_path()),
+            coverage_root: None,
+        };
+        assert_eq!(
+            verdict(&gated_params(&fixture), env_map).as_deref(),
+            Some("pass"),
+            "FALLOW_COVERAGE beats health.coverage while health.coverageRoot still applies"
+        );
+        let stale_env = CoverageInputs {
+            coverage: Some(fixture.path("artifacts/stale.json")),
+            coverage_root: Some(std::path::PathBuf::from(COVERAGE_ROOT)),
+        };
+        assert_eq!(
+            verdict(&gated_params(&fixture), stale_env.clone()).as_deref(),
+            Some("warn"),
+            "a stale env map falls back to the estimate"
+        );
+        let with_parameter = AuditParams {
+            coverage: Some(fixture.coverage_path().display().to_string()),
+            ..gated_params(&fixture)
+        };
+        assert_eq!(
+            verdict(&with_parameter, stale_env).as_deref(),
+            Some("pass"),
+            "the coverage parameter beats FALLOW_COVERAGE while FALLOW_COVERAGE_ROOT still applies"
+        );
+
+        fixture.write_health_config(
+            r#"{"coverage":"artifacts/coverage-final.json","coverageRoot":"/wrong/root"}"#,
+        );
+        assert_eq!(
+            verdict(&gated_params(&fixture), CoverageInputs::default()).as_deref(),
+            Some("warn"),
+            "a wrong config root strips nothing and matches nothing"
+        );
+        let env_root = CoverageInputs {
+            coverage: None,
+            coverage_root: Some(std::path::PathBuf::from(COVERAGE_ROOT)),
+        };
+        assert_eq!(
+            verdict(&gated_params(&fixture), env_root).as_deref(),
+            Some("pass"),
+            "FALLOW_COVERAGE_ROOT beats health.coverageRoot while health.coverage still applies"
+        );
+    }
+
+    /// #2368: a configured map that does not exist is the structured
+    /// `FALLOW_INVALID_COVERAGE_PATH` error, checked under `root` rather than
+    /// under the MCP server's working directory.
+    #[test]
+    fn typed_route_missing_config_coverage_is_structured_error() {
+        let fixture = CoverageFixture::new(true);
+        fixture.write_health_config(r#"{"coverage":"artifacts/missing.json"}"#);
+
+        let error = typed_route_error(&gated_params(&fixture));
+        assert_eq!(error["code"], "FALLOW_INVALID_COVERAGE_PATH", "{error}");
+        assert_eq!(error["exit_code"], 2, "{error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("missing.json") && message.contains(&fixture.root_string()),
+            "the message names the path under root: {message}"
+        );
+    }
+
+    /// #2368: a relative `health.coverageRoot` is the structured
+    /// `FALLOW_INVALID_COVERAGE_ROOT` error whose context names the config
+    /// key that supplied it.
+    #[test]
+    fn typed_route_relative_config_coverage_root_is_structured_error() {
+        let fixture = CoverageFixture::new(true);
+        fixture.write_health_config(r#"{"coverageRoot":"src"}"#);
+
+        let error = typed_route_error(&gated_params(&fixture));
+        assert_eq!(error["code"], "FALLOW_INVALID_COVERAGE_ROOT", "{error}");
+        assert_eq!(error["context"], "health.coverageRoot", "{error}");
+        assert_eq!(error["exit_code"], 2, "{error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("--coverage-root expects an absolute path")
+                && message.contains("got 'src'"),
+            "{message}"
+        );
+    }
+
+    /// The `all` gate lets a CRAP score from estimated coverage fail the run,
+    /// which `new-only` does not do.
+    fn gated_params(fixture: &CoverageFixture) -> AuditParams {
+        AuditParams {
+            root: Some(fixture.root_string()),
+            base: Some("HEAD~1".to_string()),
+            gate: Some("all".to_string()),
+            max_crap: Some(10.0),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        }
+    }
+
+    fn typed_route_error(params: &AuditParams) -> serde_json::Value {
+        let body = run_audit_api_value_with_env(params, Some(CoverageInputs::default()))
+            .expect_err("the typed route rejects the inputs");
+        serde_json::from_str(&body).expect("structured error body")
+    }
+
+    #[test]
+    fn gate_all_audit_uses_programmatic_api_route() {
+        let params = AuditParams {
+            gate: Some("all".to_string()),
+            ..AuditParams::default()
+        };
+        let options = audit_options_from_params(&params, None, EnvSnapshot::capture())
+            .expect("audit options");
+        assert_eq!(options.gate, Some(AuditGate::All));
+        assert!(options.analysis.explain);
+    }
+
+    #[tokio::test]
+    async fn run_audit_gate_all_api_path_returns_json_without_cli_binary() {
+        let project = audit_fixture();
+
+        let result = run_audit(AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            gate: Some("all".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .await
+        .expect("api result");
+
+        assert_eq!(result.is_error, Some(false));
+        let text = match &result.content[0] {
+            ContentBlock::Text(text) => &text.text,
+            _ => panic!("expected text content"),
+        };
+        let json: serde_json::Value = serde_json::from_str(text).expect("json");
+        assert_eq!(json["kind"], "audit");
+        assert_eq!(json["command"], "audit");
+        assert!(json["dead_code"].is_object());
+    }
+
+    #[tokio::test]
+    async fn run_audit_default_new_only_api_path_marks_introduced_without_cli_binary() {
+        let project = audit_fixture();
+
+        let result = run_audit(AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .await
+        .expect("api result");
+
+        assert_eq!(result.is_error, Some(false));
+        let text = match &result.content[0] {
+            ContentBlock::Text(text) => &text.text,
+            _ => panic!("expected text content"),
+        };
+        let json: serde_json::Value = serde_json::from_str(text).expect("json");
+        assert_eq!(json["kind"], "audit");
+        assert_eq!(json["attribution"]["gate"], "new-only");
+        assert_eq!(json["attribution"]["dead_code_introduced"], 1);
+        assert_eq!(
+            json["dead_code"]["findings"][0]["details"]["introduced"],
+            true
+        );
+    }
+
+    #[test]
+    fn audit_api_value_preserves_styling_gate_parity() {
+        let project = audit_styling_fixture();
+        std::fs::write(
+            project.path().join("src/styles.css"),
+            "#app .legacy .title { color: red; }\n.plain { color: blue; }\n",
+        )
+        .expect("write inherited-only change");
+
+        let all = run_audit_api_value(&AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            gate: Some("all".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("all-gate MCP API value")
+        .expect("typed API path");
+        assert_eq!(all["verdict"], "fail");
+
+        let new_only = run_audit_api_value(&AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("new-only MCP API value")
+        .expect("typed API path");
+        assert_eq!(new_only["verdict"], "pass");
+        assert_eq!(new_only["attribution"]["styling_introduced"], 0);
+        assert_eq!(new_only["attribution"]["styling_inherited"], 1);
+        assert_eq!(new_only["attribution"]["duplication_demoted"], 0);
+        assert_eq!(
+            new_only["health"]["findings"][0]["details"]["introduced"],
+            false
+        );
+
+        std::fs::write(
+            project.path().join("src/styles.css"),
+            "#app .legacy .title { color: red; }\n.plain { color: blue; }\n#app .introduced .title { color: green; }\n",
+        )
+        .expect("write introduced styling change");
+        let introduced = run_audit_api_value(&AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("introduced MCP API value")
+        .expect("typed API path");
+        assert_eq!(introduced["verdict"], "fail");
+        assert_eq!(introduced["attribution"]["styling_introduced"], 1);
+        assert_eq!(introduced["attribution"]["styling_inherited"], 1);
+        assert!(
+            introduced["health"]["findings"]
+                .as_array()
+                .expect("styling findings")
+                .iter()
+                .any(|finding| finding["details"]["line"] == 3
+                    && finding["details"]["introduced"] == true)
+        );
+    }
+
+    /// Without a `gate` parameter the typed route reads `audit.gate` from
+    /// the config, as `fallow audit` without `--gate` does.
+    #[test]
+    fn audit_api_value_reads_the_config_gate() {
+        let project = audit_styling_fixture();
+        std::fs::write(
+            project.path().join(".fallowrc.json"),
+            r#"{"rules":{"css-selector-complexity":"error"},"audit":{"gate":"all"}}"#,
+        )
+        .expect("write config gate");
+        std::fs::write(
+            project.path().join("src/styles.css"),
+            "#app .legacy .title { color: red; }\n.plain { color: blue; }\n",
+        )
+        .expect("write inherited-only change");
+        let params = AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        };
+
+        let value = run_audit_api_value(&params)
+            .expect("config-gate MCP API value")
+            .expect("typed API path");
+        assert_eq!(value["attribution"]["gate"], "all", "{value}");
+        assert_eq!(value["verdict"], "fail", "{value}");
+
+        let overridden = run_audit_api_value(&AuditParams {
+            gate: Some("new-only".to_string()),
+            ..params
+        })
+        .expect("new-only MCP API value")
+        .expect("typed API path");
+        assert_eq!(overridden["attribution"]["gate"], "new-only");
+        assert_eq!(overridden["verdict"], "pass", "{overridden}");
+    }
+
+    /// The typed route applies a baseline from the `baselines` section to
+    /// the head pass, as `fallow audit` does, so the tool needs no CLI.
+    /// `no_baseline` turns the key off.
+    #[tokio::test]
+    async fn config_baseline_stays_on_the_typed_route() {
+        let project = audit_fixture();
+        std::fs::write(
+            project.path().join(".fallowrc.json"),
+            r#"{"baselines":{"deadCode":"dead-code-baseline.json"}}"#,
+        )
+        .expect("write config baseline");
+        std::fs::write(
+            project.path().join("dead-code-baseline.json"),
+            serde_json::json!({"version":4,"dead_code":{
+                "settings":{"mode":"dead-code","production":false,"type_aware":false,"thresholds":{"include_entry_exports":false}},
+                "analysis_identity":fallow_types::semantic::SemanticAnalysisIdentity::syntactic(),
+                "identity":"dc1","unused_files":["unused-file:src/feature.ts"],"unused_exports":[],"unused_types":[],"unused_dependencies":[],"unused_dev_dependencies":[]
+            }}).to_string(),
+        )
+        .expect("write baseline");
+        let params = AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        };
+        let audit = run_audit_api_value(&params)
+            .expect("typed audit")
+            .expect("the typed route answers");
+        let dead_code = &audit["dead_code"];
+        assert_eq!(
+            dead_code["findings"].as_array().map(Vec::len),
+            Some(0),
+            "{audit}"
+        );
+        assert_eq!(
+            audit["baseline_staleness"]["dead_code"]["source"], "config",
+            "{audit}"
+        );
+
+        let unfiltered = run_audit_api_value(&AuditParams {
+            no_baseline: Some(true),
+            ..params
+        })
+        .expect("typed audit")
+        .expect("the typed route answers");
+        assert_eq!(
+            unfiltered["dead_code"]["findings"].as_array().map(Vec::len),
+            Some(1),
+            "{unfiltered}"
+        );
+    }
+
+    /// A typed error, such as an unknown base ref, stays a structured error of
+    /// the typed route.
+    #[tokio::test]
+    async fn unknown_audit_base_returns_a_structured_error() {
+        let project = audit_fixture();
+        let result = run_audit(AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("no-such-ref-for-audit".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .await
+        .expect("a typed error result, not a CLI start failure");
+        assert_eq!(result.is_error, Some(true));
+        let text = match &result.content[0] {
+            ContentBlock::Text(text) => &text.text,
+            _ => panic!("expected text content"),
+        };
+        assert!(text.contains("FALLOW_CHANGED_FILES_FAILED"), "{text}");
+    }
+
+    fn audit_fixture() -> tempfile::TempDir {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("src")).expect("create src");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"audit-api","type":"module","main":"src/index.ts"}"#,
+        )
+        .expect("write package");
+        std::fs::write(
+            project.path().join("src/index.ts"),
+            "console.log('entry');\n",
+        )
+        .expect("write entry");
+        git(project.path(), &["init"]);
+        git(project.path(), &["add", "."]);
+        git(
+            project.path(),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        std::fs::write(
+            project.path().join("src/feature.ts"),
+            "export const unused = 1;\n",
+        )
+        .expect("write changed source");
+        project
+    }
+
+    /// A function with `branches` early returns and `padding` plain lines.
+    fn hotspot_source(branches: usize, padding: usize) -> String {
+        use std::fmt::Write as _;
+        let mut source =
+            String::from("export function work(x: number): number {\n  let total = 0;\n");
+        for line in 0..padding {
+            let _ = writeln!(source, "  total += {line};");
+        }
+        for branch in 0..branches {
+            let _ = writeln!(source, "  if (x === {branch}) return {branch} + total;");
+        }
+        source.push_str("  return -1;\n}\nconsole.log(work(1));\n");
+        source
+    }
+
+    #[test]
+    fn audit_api_value_applies_the_worsened_param() {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("src")).expect("create src");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"audit-mcp-worsened","type":"module","main":"src/index.ts"}"#,
+        )
+        .expect("write package");
+        std::fs::write(
+            project.path().join(".fallowrc.json"),
+            r#"{"rules":{"high-cyclomatic-complexity":"error","high-cognitive-complexity":"error"},"health":{"maxCyclomatic":15,"maxCognitive":15,"maxCrap":999999999,"maxUnitSize":999999}}"#,
+        )
+        .expect("write config");
+        std::fs::write(project.path().join("src/index.ts"), hotspot_source(20, 2))
+            .expect("write base");
+        git(project.path(), &["init"]);
+        git(project.path(), &["add", "."]);
+        git(
+            project.path(),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        // Only the line count grows, so the finding is worsened, not introduced.
+        std::fs::write(project.path().join("src/index.ts"), hotspot_source(20, 40))
+            .expect("write grown function");
+        let params = |worsened: Option<&str>| AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            worsened: worsened.map(str::to_string),
+            no_cache: Some(true),
+            css: Some(false),
+            ..AuditParams::default()
+        };
+
+        let default = run_audit_api_value(&params(None))
+            .expect("default MCP API value")
+            .expect("typed API path");
+        assert_eq!(default["verdict"], "warn", "{default:#}");
+        assert_eq!(default["attribution"]["worsened"], "warn");
+        assert_eq!(default["attribution"]["complexity_worsened"], 2);
+
+        let error = run_audit_api_value(&params(Some("error")))
+            .expect("error MCP API value")
+            .expect("typed API path");
+        assert_eq!(error["verdict"], "fail", "{error:#}");
+        assert_eq!(error["attribution"]["worsened"], "error");
+    }
+
+    fn audit_styling_fixture() -> tempfile::TempDir {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("src")).expect("create src");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"audit-mcp-styling","type":"module","main":"src/index.ts"}"#,
+        )
+        .expect("write package");
+        std::fs::write(
+            project.path().join(".fallowrc.json"),
+            r#"{"rules":{"css-selector-complexity":"error"}}"#,
+        )
+        .expect("write config");
+        std::fs::write(
+            project.path().join("src/index.ts"),
+            "console.log('entry');\n",
+        )
+        .expect("write entry");
+        std::fs::write(
+            project.path().join("src/styles.css"),
+            "#app .legacy .title { color: red; }\n",
+        )
+        .expect("write inherited styling");
+        git(project.path(), &["init"]);
+        git(project.path(), &["add", "."]);
+        git(
+            project.path(),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        project
+    }
+
+    #[tokio::test]
+    async fn configured_type_aware_runs_in_process() {
+        use super::super::api_runtime::{assert_report, write_type_aware_config};
+        for config in [
+            r#"{"typeAware":{"enabled":true}}"#,
+            r#"{"audit":{"typeAware":true}}"#,
+        ] {
+            let project = audit_fixture();
+            write_type_aware_config(project.path(), config);
+            let params = AuditParams {
+                root: Some(project.path().display().to_string()),
+                base: Some("HEAD".to_string()),
+                no_cache: Some(true),
+                ..AuditParams::default()
+            };
+
+            assert_report(run_audit(params).await, "audit");
+        }
+
+        // `type_aware: false` keeps the audit syntactic.
+        let project = audit_fixture();
+        write_type_aware_config(project.path(), r#"{"audit":{"typeAware":true}}"#);
+        let off = || AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            type_aware: Some(false),
+            ..AuditParams::default()
+        };
+        assert!(
+            run_audit_api_value(&off()).expect("typed audit").is_some(),
+            "`type_aware: false` stays on the typed route"
+        );
+        let options =
+            audit_options_from_params(&off(), None, EnvSnapshot::none()).expect("audit options");
+        assert_eq!(options.analysis.type_aware.enabled, Some(false));
+
+        let project = audit_fixture();
+        write_type_aware_config(
+            project.path(),
+            r#"{"typeAware":{"enabled":true},"audit":{"typeAware":false}}"#,
+        );
+        let value = run_audit_api_value(&AuditParams {
+            root: Some(project.path().display().to_string()),
+            base: Some("HEAD".to_string()),
+            no_cache: Some(true),
+            ..AuditParams::default()
+        })
+        .expect("typed audit")
+        .expect("a syntactic audit stays on the typed route");
+        assert!(value["verdict"].is_string(), "{value}");
+    }
+}
+
+#[cfg(test)]
+mod shared_settings_tests {
+    use super::super::shared_settings::Scope;
+    use super::*;
+
+    #[test]
+    fn every_shared_param_reaches_the_options() {
+        super::super::shared_settings::assert_shared_settings(
+            "audit",
+            &serde_json::json!({}),
+            Scope::ALL,
+            |params: &AuditParams| {
+                audit_options_from_params(params, None, EnvSnapshot::capture())
+                    .expect("options")
+                    .analysis
+            },
+        );
+    }
+}

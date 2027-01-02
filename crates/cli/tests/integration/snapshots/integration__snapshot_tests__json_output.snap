@@ -1,0 +1,1053 @@
+---
+source: crates/cli/tests/integration/snapshot_tests.rs
+expression: "json_str.replace(&format!(\"\\\"version\\\": \\\"{}\\\"\", env!(\"CARGO_PKG_VERSION\")),\n\"\\\"version\\\": \\\"[VERSION]\\\"\",)"
+---
+{
+  "kind": "dead-code",
+  "protocol_version": 1,
+  "schema_version": 1,
+  "version": "[VERSION]",
+  "elapsed_ms": 42,
+  "total_findings": 29,
+  "summary": {
+    "total_findings": 29,
+    "unused_files": 1,
+    "unused_exports": 1,
+    "unused_types": 1,
+    "private_type_leaks": 0,
+    "deprecated_exports_in_use": 0,
+    "unused_dependencies": 3,
+    "unused_enum_members": 1,
+    "unused_class_members": 1,
+    "unused_namespace_members": 0,
+    "unused_store_members": 1,
+    "unprovided_injects": 1,
+    "writes_outside_transaction": 1,
+    "unrendered_components": 0,
+    "unused_component_props": 0,
+    "absent_component_props": 0,
+    "unused_component_emits": 0,
+    "unused_component_inputs": 1,
+    "unused_component_outputs": 1,
+    "unused_svelte_events": 1,
+    "unused_effect_layers": 0,
+    "unused_tagged_errors": 0,
+    "unproduced_catch_tags": 0,
+    "unused_server_actions": 0,
+    "unused_load_data_keys": 0,
+    "unresolved_imports": 1,
+    "unlisted_dependencies": 1,
+    "unlisted_binaries": 0,
+    "duplicate_exports": 1,
+    "duplicate_export_aliases": 0,
+    "type_only_dependencies": 1,
+    "test_only_dependencies": 1,
+    "dev_dependencies_in_production": 0,
+    "stale_suppressions": 0,
+    "unused_catalog_entries": 2,
+    "empty_catalog_groups": 1,
+    "unresolved_catalog_references": 1,
+    "unused_dependency_overrides": 1,
+    "misconfigured_dependency_overrides": 1,
+    "invalid_client_exports": 1,
+    "mixed_client_server_barrels": 1,
+    "misplaced_directives": 0,
+    "route_collisions": 0,
+    "dynamic_segment_name_conflicts": 0,
+    "by_rule": {
+      "circular-dependency": 1,
+      "duplicate-export": 1,
+      "empty-catalog-group": 1,
+      "invalid-client-export": 1,
+      "misconfigured-dependency-override": 1,
+      "mixed-client-server-barrel": 1,
+      "re-export-cycle": 1,
+      "test-only-dependency": 1,
+      "type-only-dependency": 1,
+      "unlisted-dependency": 1,
+      "unprovided-inject": 1,
+      "unresolved-catalog-reference": 1,
+      "unresolved-import": 1,
+      "unused-catalog-entry": 2,
+      "unused-class-member": 1,
+      "unused-component-input": 1,
+      "unused-component-output": 1,
+      "unused-dependency": 1,
+      "unused-dependency-override": 1,
+      "unused-dev-dependency": 1,
+      "unused-enum-member": 1,
+      "unused-export": 1,
+      "unused-file": 1,
+      "unused-optional-dependency": 1,
+      "unused-store-member": 1,
+      "unused-svelte-event": 1,
+      "unused-type": 1,
+      "write-outside-transaction": 1
+    }
+  },
+  "analysis_coverage": {
+    "complete": true,
+    "blind_spots": []
+  },
+  "next_steps": [
+    {
+      "id": "trace-unused-export",
+      "command": "fallow dead-code --trace=src/utils.ts:helperFn",
+      "reason": "check reachability_caveats before you remove an export that appears unused"
+    }
+  ],
+  "exit_code": 0,
+  "findings": [
+    {
+      "rule": "unused-file",
+      "finding_id": "f1:unused-file:2c1e6aafed5377fd",
+      "severity": "warn",
+      "location": {
+        "path": "src/dead.ts"
+      },
+      "actions": [
+        {
+          "type": "delete-file",
+          "auto_fixable": false,
+          "description": "Delete this file",
+          "note": "File deletion may remove runtime functionality not visible to static analysis"
+        },
+        {
+          "type": "suppress-file",
+          "auto_fixable": false,
+          "description": "Suppress with a file-level comment at the top of the file",
+          "comment": "// fallow-ignore-file unused-file"
+        }
+      ],
+      "details": {
+        "path": "src/dead.ts"
+      }
+    },
+    {
+      "rule": "unused-export",
+      "finding_id": "f1:unused-export:b587a896824acf23",
+      "severity": "error",
+      "location": {
+        "path": "src/utils.ts",
+        "line": 10,
+        "col": 4
+      },
+      "actions": [
+        {
+          "type": "remove-export",
+          "auto_fixable": true,
+          "description": "Remove the unused export from the public API"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-export"
+        }
+      ],
+      "details": {
+        "path": "src/utils.ts",
+        "export_name": "helperFn",
+        "is_type_only": false,
+        "line": 10,
+        "col": 4,
+        "span_start": 120,
+        "is_re_export": false
+      }
+    },
+    {
+      "rule": "unused-type",
+      "finding_id": "f1:unused-type:ba2f188cd837078a",
+      "severity": "error",
+      "location": {
+        "path": "src/types.ts",
+        "line": 5,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "remove-export",
+          "auto_fixable": true,
+          "description": "Remove the `export` (or `export type`) keyword from the type declaration"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-type"
+        }
+      ],
+      "details": {
+        "path": "src/types.ts",
+        "export_name": "OldType",
+        "is_type_only": true,
+        "line": 5,
+        "col": 0,
+        "span_start": 60,
+        "is_re_export": false
+      }
+    },
+    {
+      "rule": "unused-dependency",
+      "finding_id": "f1:unused-dependency:f2e2feba6437448f",
+      "severity": "error",
+      "location": {
+        "path": "package.json",
+        "line": 5
+      },
+      "actions": [
+        {
+          "type": "remove-dependency",
+          "auto_fixable": true,
+          "description": "Remove from dependencies in package.json"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"lodash\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "lodash",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "lodash",
+        "location": "dependencies",
+        "path": "package.json",
+        "line": 5
+      }
+    },
+    {
+      "rule": "unused-dev-dependency",
+      "finding_id": "f1:unused-dev-dependency:4498685ddb80b5e5",
+      "severity": "warn",
+      "location": {
+        "path": "package.json",
+        "line": 5
+      },
+      "actions": [
+        {
+          "type": "remove-dependency",
+          "auto_fixable": true,
+          "description": "Remove from devDependencies in package.json"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"jest\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "jest",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "jest",
+        "location": "devDependencies",
+        "path": "package.json",
+        "line": 5
+      }
+    },
+    {
+      "rule": "unused-optional-dependency",
+      "finding_id": "f1:unused-optional-dependency:44cb4d695bd637d2",
+      "severity": "warn",
+      "location": {
+        "path": "package.json",
+        "line": 5
+      },
+      "actions": [
+        {
+          "type": "remove-dependency",
+          "auto_fixable": true,
+          "description": "Remove from optionalDependencies in package.json"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"fsevents\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "fsevents",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "fsevents",
+        "location": "optionalDependencies",
+        "path": "package.json",
+        "line": 5
+      }
+    },
+    {
+      "rule": "unused-enum-member",
+      "finding_id": "f1:unused-enum-member:0374890a9264383b",
+      "severity": "warn",
+      "location": {
+        "path": "src/enums.ts",
+        "line": 8,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "remove-enum-member",
+          "auto_fixable": true,
+          "description": "Remove this enum member"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-enum-member"
+        }
+      ],
+      "details": {
+        "path": "src/enums.ts",
+        "parent_name": "Status",
+        "member_name": "Deprecated",
+        "kind": "enum_member",
+        "line": 8,
+        "col": 2
+      }
+    },
+    {
+      "rule": "unused-class-member",
+      "finding_id": "f1:unused-class-member:28311b8e2a74166f",
+      "severity": "warn",
+      "location": {
+        "path": "src/service.ts",
+        "line": 42,
+        "col": 4
+      },
+      "actions": [
+        {
+          "type": "remove-class-member",
+          "auto_fixable": false,
+          "description": "Remove this class member",
+          "note": "Class member may be used via dependency injection or decorators"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-class-member"
+        }
+      ],
+      "details": {
+        "path": "src/service.ts",
+        "parent_name": "UserService",
+        "member_name": "legacyMethod",
+        "kind": "class_method",
+        "line": 42,
+        "col": 4
+      }
+    },
+    {
+      "rule": "unused-store-member",
+      "finding_id": "f1:unused-store-member:fb14bf431be4591c",
+      "severity": "warn",
+      "location": {
+        "path": "src/stores/counter.ts",
+        "line": 24,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-store-member"
+        }
+      ],
+      "details": {
+        "path": "src/stores/counter.ts",
+        "parent_name": "useCounterStore",
+        "member_name": "legacyAction",
+        "kind": "store_member",
+        "line": 24,
+        "col": 2
+      }
+    },
+    {
+      "rule": "unresolved-import",
+      "finding_id": "f1:unresolved-import:fe209003d94a3d49",
+      "severity": "warn",
+      "location": {
+        "path": "src/app.ts",
+        "line": 3,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "resolve-import",
+          "auto_fixable": false,
+          "description": "Fix the import specifier or install the missing module",
+          "note": "Verify the module path and check tsconfig paths configuration"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"./missing-module\" to ignoreUnresolvedImports in fallow config",
+          "config_key": "ignoreUnresolvedImports",
+          "value": "./missing-module",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreUnresolvedImports/items"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unresolved-import"
+        }
+      ],
+      "details": {
+        "path": "src/app.ts",
+        "specifier": "./missing-module",
+        "line": 3,
+        "col": 0,
+        "specifier_col": 0
+      }
+    },
+    {
+      "rule": "unlisted-dependency",
+      "finding_id": "f1:unlisted-dependency:481ad70d29938dfe",
+      "severity": "error",
+      "location": {
+        "path": "src/cli.ts",
+        "line": 2,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "install-dependency",
+          "auto_fixable": false,
+          "description": "Add this package to dependencies in package.json",
+          "note": "Verify this package should be a direct dependency before adding"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"chalk\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "chalk",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "chalk",
+        "imported_from": [
+          {
+            "path": "src/cli.ts",
+            "line": 2,
+            "col": 0
+          }
+        ]
+      }
+    },
+    {
+      "rule": "duplicate-export",
+      "finding_id": "f1:duplicate-export:f13c89a9452fb536",
+      "severity": "warn",
+      "location": {
+        "path": "src/config.ts",
+        "line": 15,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "add-to-config",
+          "auto_fixable": true,
+          "description": "Add an ignoreExports rule for this export name so these files are excluded from its duplicate-export group (use when this duplication is an intentional namespace-barrel API).",
+          "config_key": "ignoreExports",
+          "value": [
+            {
+              "file": "src/config.ts",
+              "exports": [
+                "Config"
+              ]
+            },
+            {
+              "file": "src/types.ts",
+              "exports": [
+                "Config"
+              ]
+            }
+          ],
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreExports"
+        },
+        {
+          "type": "remove-duplicate",
+          "auto_fixable": false,
+          "description": "Keep one canonical export location and remove the others",
+          "note": "If every location is the sole `index.*` of its directory, this is likely an intentional namespace-barrel API. Prefer adding the duplicate export names of these files to `ignoreExports` over removing exports."
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line duplicate-export",
+          "scope": "per-location"
+        }
+      ],
+      "details": {
+        "export_name": "Config",
+        "locations": [
+          {
+            "path": "src/config.ts",
+            "line": 15,
+            "col": 0
+          },
+          {
+            "path": "src/types.ts",
+            "line": 30,
+            "col": 0
+          }
+        ]
+      }
+    },
+    {
+      "rule": "type-only-dependency",
+      "finding_id": "f1:type-only-dependency:18506e77ce9a9b57",
+      "severity": "warn",
+      "location": {
+        "path": "package.json",
+        "line": 8
+      },
+      "actions": [
+        {
+          "type": "move-to-dev",
+          "auto_fixable": false,
+          "description": "Move to devDependencies (only type imports are used)",
+          "note": "Type imports are erased at runtime so this dependency is not needed in production"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"zod\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "zod",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "zod",
+        "path": "package.json",
+        "line": 8
+      }
+    },
+    {
+      "rule": "test-only-dependency",
+      "finding_id": "f1:test-only-dependency:25c8031397b1f8e0",
+      "severity": "warn",
+      "location": {
+        "path": "package.json",
+        "line": 12
+      },
+      "actions": [
+        {
+          "type": "move-to-dev",
+          "auto_fixable": false,
+          "description": "Move to devDependencies (only test files import this)",
+          "note": "Only test files import this package so it does not need to be a production dependency"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Add \"msw\" to ignoreDependencies in fallow config",
+          "config_key": "ignoreDependencies",
+          "value": "msw",
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencies/items"
+        }
+      ],
+      "details": {
+        "package_name": "msw",
+        "path": "package.json",
+        "line": 12
+      }
+    },
+    {
+      "rule": "circular-dependency",
+      "finding_id": "f1:circular-dependency:621be7b9437e105b",
+      "severity": "error",
+      "location": {
+        "path": "src/a.ts",
+        "line": 3,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "refactor-cycle",
+          "auto_fixable": false,
+          "description": "Extract shared logic into a separate module to break the cycle",
+          "note": "Circular imports can cause initialization issues and make code harder to reason about"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line circular-dependency"
+        }
+      ],
+      "details": {
+        "files": [
+          "src/a.ts",
+          "src/b.ts"
+        ],
+        "length": 2,
+        "line": 3,
+        "col": 0,
+        "edges": []
+      }
+    },
+    {
+      "rule": "re-export-cycle",
+      "finding_id": "f1:re-export-cycle:a78ad50b68e3a3e5",
+      "severity": "warn",
+      "location": {
+        "path": "src/api/index.ts",
+        "line": 1,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "refactor-re-export-cycle",
+          "auto_fixable": false,
+          "description": "Remove one `export * from` (or `export { ... } from`) statement on any one member to break the cycle",
+          "note": "Re-export cycles are structurally a no-op: chain propagation through the loop never reaches a terminating module, so imports from any member may silently come up empty."
+        },
+        {
+          "type": "suppress-file",
+          "auto_fixable": false,
+          "description": "Suppress with a file-level comment at the top of this file. One suppression on any member breaks the cycle for every member (see the sibling `files` array).",
+          "comment": "// fallow-ignore-file re-export-cycle"
+        }
+      ],
+      "details": {
+        "files": [
+          "src/api/index.ts",
+          "src/api/internal/index.ts"
+        ],
+        "kind": "multi-node",
+        "line": 1,
+        "col": 0
+      }
+    },
+    {
+      "rule": "invalid-client-export",
+      "finding_id": "f1:invalid-client-export:f3798221a16ef7c2",
+      "severity": "warn",
+      "location": {
+        "path": "app/page.tsx",
+        "line": 3,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "move-to-server-module",
+          "auto_fixable": false,
+          "description": "Move the server-only export to a non-client module and import it from there",
+          "note": "A \"use client\" file cannot export a Next.js server-only or route-config name; Next.js rejects it at build time"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line invalid-client-export"
+        }
+      ],
+      "details": {
+        "path": "app/page.tsx",
+        "export_name": "metadata",
+        "directive": "use client",
+        "line": 3,
+        "col": 0
+      }
+    },
+    {
+      "rule": "mixed-client-server-barrel",
+      "finding_id": "f1:mixed-client-server-barrel:2a5660befb8b47d2",
+      "severity": "warn",
+      "location": {
+        "path": "app/components/index.ts",
+        "line": 2,
+        "col": 0
+      },
+      "actions": [
+        {
+          "type": "split-mixed-barrel",
+          "auto_fixable": false,
+          "description": "Split the barrel so client and server-only modules are re-exported from separate files",
+          "note": "Importing one name from this barrel drags the other's directive across the client/server boundary"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line mixed-client-server-barrel"
+        }
+      ],
+      "details": {
+        "path": "app/components/index.ts",
+        "client_origin": "./Button",
+        "server_origin": "./fetchUser",
+        "line": 2,
+        "col": 0
+      }
+    },
+    {
+      "rule": "unprovided-inject",
+      "finding_id": "f1:unprovided-inject:0f75f4db9abd7bf1",
+      "severity": "warn",
+      "location": {
+        "path": "src/useTheme.ts",
+        "line": 5,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "provide-inject",
+          "auto_fixable": false,
+          "description": "Provide this injected key, or remove the inject / getContext call",
+          "note": "Manual review required: dependency-injection keys can be provided by framework wiring, tests, or package consumers outside this project."
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unprovided-inject"
+        }
+      ],
+      "details": {
+        "path": "src/useTheme.ts",
+        "key_name": "THEME_KEY",
+        "framework": "vue",
+        "line": 5,
+        "col": 2
+      }
+    },
+    {
+      "rule": "write-outside-transaction",
+      "finding_id": "f1:write-outside-transaction:f9b7ca7f60245409",
+      "severity": "warn",
+      "location": {
+        "path": "src/orders.ts",
+        "line": 12,
+        "col": 10
+      },
+      "actions": [
+        {
+          "type": "use-transaction-client",
+          "auto_fixable": false,
+          "description": "Call `tx.payment.create` instead of `prisma.payment.create`.",
+          "note": "Keep the outer client if this write must persist after a rollback, or if the project carries the transaction through AsyncLocalStorage. Then suppress the line."
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line write-outside-transaction"
+        }
+      ],
+      "details": {
+        "path": "src/orders.ts",
+        "callee": "prisma.payment.create",
+        "outer_client": "prisma",
+        "transaction_client": "tx",
+        "transaction_line": 10,
+        "line": 12,
+        "col": 10
+      }
+    },
+    {
+      "rule": "unused-component-input",
+      "finding_id": "f1:unused-component-input:d8468af88f520ee7",
+      "severity": "warn",
+      "location": {
+        "path": "src/user-card.component.ts",
+        "line": 12,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-component-input"
+        }
+      ],
+      "details": {
+        "path": "src/user-card.component.ts",
+        "component_name": "UserCardComponent",
+        "input_name": "variant",
+        "line": 12,
+        "col": 2
+      }
+    },
+    {
+      "rule": "unused-component-output",
+      "finding_id": "f1:unused-component-output:577de79175ad1325",
+      "severity": "warn",
+      "location": {
+        "path": "src/user-card.component.ts",
+        "line": 15,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-component-output"
+        }
+      ],
+      "details": {
+        "path": "src/user-card.component.ts",
+        "component_name": "UserCardComponent",
+        "output_name": "selected",
+        "line": 15,
+        "col": 2
+      }
+    },
+    {
+      "rule": "unused-svelte-event",
+      "finding_id": "f1:unused-svelte-event:b09ee460b92be143",
+      "severity": "warn",
+      "location": {
+        "path": "src/Child.svelte",
+        "line": 6,
+        "col": 2
+      },
+      "actions": [
+        {
+          "type": "wire-svelte-event",
+          "auto_fixable": false,
+          "description": "Add or forward a listener for this custom event, or remove the dispatch",
+          "note": "Manual review required: public Svelte component APIs can intentionally dispatch events for package consumers outside this project."
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with an inline comment above the line",
+          "comment": "// fallow-ignore-next-line unused-svelte-event"
+        }
+      ],
+      "details": {
+        "path": "src/Child.svelte",
+        "component_name": "Child",
+        "event_name": "dead",
+        "line": 6,
+        "col": 2
+      }
+    },
+    {
+      "rule": "unused-catalog-entry",
+      "finding_id": "f1:unused-catalog-entry:860d8378ef42b591",
+      "severity": "warn",
+      "location": {
+        "path": "pnpm-workspace.yaml",
+        "line": 6
+      },
+      "actions": [
+        {
+          "type": "remove-catalog-entry",
+          "auto_fixable": true,
+          "description": "Remove the entry from pnpm-workspace.yaml",
+          "note": "If any consumer declares the same package with a hardcoded version, switch the consumer to `catalog:` before removing"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with a YAML comment above the line",
+          "comment": "# fallow-ignore-next-line unused-catalog-entry"
+        }
+      ],
+      "details": {
+        "entry_name": "is-even",
+        "catalog_name": "default",
+        "path": "pnpm-workspace.yaml",
+        "line": 6
+      }
+    },
+    {
+      "rule": "unused-catalog-entry",
+      "finding_id": "f1:unused-catalog-entry:7a22b93c9e9584b0",
+      "severity": "warn",
+      "location": {
+        "path": "pnpm-workspace.yaml",
+        "line": 12
+      },
+      "actions": [
+        {
+          "type": "remove-catalog-entry",
+          "auto_fixable": false,
+          "description": "Remove the entry from pnpm-workspace.yaml",
+          "note": "If any consumer declares the same package with a hardcoded version, switch the consumer to `catalog:` before removing"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with a YAML comment above the line",
+          "comment": "# fallow-ignore-next-line unused-catalog-entry"
+        }
+      ],
+      "details": {
+        "entry_name": "old-thing",
+        "catalog_name": "legacy",
+        "path": "pnpm-workspace.yaml",
+        "line": 12,
+        "hardcoded_consumers": [
+          "apps/web/package.json"
+        ]
+      }
+    },
+    {
+      "rule": "empty-catalog-group",
+      "finding_id": "f1:empty-catalog-group:948a88a6c8c6da34",
+      "severity": "warn",
+      "location": {
+        "path": "pnpm-workspace.yaml",
+        "line": 10
+      },
+      "actions": [
+        {
+          "type": "remove-empty-catalog-group",
+          "auto_fixable": true,
+          "description": "Remove the empty named catalog group from pnpm-workspace.yaml",
+          "note": "Only named groups under `catalogs:` are flagged; the top-level `catalog:` hook is intentionally ignored"
+        },
+        {
+          "type": "suppress-line",
+          "auto_fixable": false,
+          "description": "Suppress with a YAML comment above the line",
+          "comment": "# fallow-ignore-next-line empty-catalog-group"
+        }
+      ],
+      "details": {
+        "catalog_name": "react17",
+        "path": "pnpm-workspace.yaml",
+        "line": 10
+      }
+    },
+    {
+      "rule": "unresolved-catalog-reference",
+      "finding_id": "f1:unresolved-catalog-reference:0bed1d624f3997a2",
+      "severity": "warn",
+      "location": {
+        "path": "packages/app/package.json",
+        "line": 14
+      },
+      "actions": [
+        {
+          "type": "update-catalog-reference",
+          "auto_fixable": false,
+          "description": "Switch the reference from `catalog:react17` to a catalog that declares `old-react`",
+          "available_in_catalogs": [
+            "react18"
+          ],
+          "suggested_target": "react18"
+        },
+        {
+          "type": "remove-catalog-reference",
+          "auto_fixable": false,
+          "description": "Remove the catalog reference and pin a hardcoded version in its place",
+          "note": "Use only when neither another catalog declares the package nor the named catalog should grow to include it"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Suppress this reference via ignoreCatalogReferences in fallow config (use when the catalog edit is intentionally landing in a separate PR or the package is a placeholder).",
+          "config_key": "ignoreCatalogReferences",
+          "value": {
+            "package": "old-react",
+            "catalog": "react17",
+            "consumer": "packages/app/package.json"
+          },
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreCatalogReferences/items"
+        }
+      ],
+      "details": {
+        "entry_name": "old-react",
+        "catalog_name": "react17",
+        "path": "packages/app/package.json",
+        "line": 14,
+        "available_in_catalogs": [
+          "react18"
+        ]
+      }
+    },
+    {
+      "rule": "unused-dependency-override",
+      "finding_id": "f1:unused-dependency-override:e979ff740cbad270",
+      "severity": "warn",
+      "location": {
+        "path": "pnpm-workspace.yaml",
+        "line": 9
+      },
+      "actions": [
+        {
+          "type": "remove-dependency-override",
+          "auto_fixable": false,
+          "description": "Remove the package-manager override entry from its declaration source",
+          "note": "Conservative static check; verify against the active package manager's frozen-lockfile install before removing in case the override targets a transitive dependency (CVE-fix pattern)"
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Suppress this override finding via ignoreDependencyOverrides in fallow config (use for CVE-fix overrides that target a purely-transitive package).",
+          "config_key": "ignoreDependencyOverrides",
+          "value": {
+            "package": "axios",
+            "source": "pnpm-workspace.yaml"
+          },
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencyOverrides/items"
+        }
+      ],
+      "details": {
+        "raw_key": "axios",
+        "target_package": "axios",
+        "version_range": "^1.6.0",
+        "source": "pnpm-workspace.yaml",
+        "path": "pnpm-workspace.yaml",
+        "line": 9,
+        "hint": "may target a transitive dependency; pnpm install --frozen-lockfile is the ground truth"
+      }
+    },
+    {
+      "rule": "misconfigured-dependency-override",
+      "finding_id": "f1:misconfigured-dependency-override:c71a7867c871efe3",
+      "severity": "warn",
+      "location": {
+        "path": "package.json",
+        "line": 3
+      },
+      "actions": [
+        {
+          "type": "fix-dependency-override",
+          "auto_fixable": false,
+          "description": "Fix the package-manager override key or value: invalid entries are rejected or ignored",
+          "note": "Common shapes: bare `pkg`, scoped `@scope/pkg`, version-selector `pkg@<2`, parent-chain `parent>child`. Valid values include semver ranges, `-` (removal), `$ref` (self-ref), and `npm:alias@^1`."
+        },
+        {
+          "type": "add-to-config",
+          "auto_fixable": false,
+          "description": "Suppress this override finding via ignoreDependencyOverrides in fallow config (use for CVE-fix overrides that target a purely-transitive package).",
+          "config_key": "ignoreDependencyOverrides",
+          "value": {
+            "package": "@types/react@<<18",
+            "source": "package.json"
+          },
+          "value_schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json#/properties/ignoreDependencyOverrides/items"
+        }
+      ],
+      "details": {
+        "raw_key": "@types/react@<<18",
+        "raw_value": "18.0.0",
+        "reason": "unparsable-key",
+        "source": "package.json",
+        "path": "package.json",
+        "line": 3
+      }
+    }
+  ],
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  }
+}

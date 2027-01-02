@@ -1,0 +1,1 @@
+{"rules": {"test-only-dependency": "warn", "type-only-dependency": "warn"}}
